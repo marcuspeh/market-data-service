@@ -176,6 +176,57 @@ class TestHistoricalOnly:
         assert len(stored) == 1
         assert stored[0]["kind"] == "split"
 
+    async def test_action_sync_failure_does_not_fail_a_cached_read(
+        self, service: MarketDataService, store: MarketBarsStore, today: date
+    ):
+        """A Polygon outage on the actions endpoint must not fail a read.
+
+        The bars are cached either way, so they are served with the
+        actions already on disk instead of the request failing.
+        """
+        end = today - timedelta(days=1)
+        start = end - timedelta(days=4)
+        cache_start = start - LOOKBACK
+        store.write_bars(
+            "AAPL",
+            [
+                _bar(cache_start + timedelta(days=i))
+                for i in range((end - cache_start).days + 1)
+            ],
+        )
+        service._polygon.fetch_splits = AsyncMock(
+            side_effect=PolygonError("Polygon HTTP 429 for AAPL")
+        )
+
+        result = await service.get_bars("AAPL", start, end)
+
+        assert result["bars"], "the cached bars must still be served"
+        assert all(b["source"] == "cache" for b in result["bars"])
+
+    async def test_failed_action_sync_is_not_remembered_as_fresh(
+        self, service: MarketDataService, store: MarketBarsStore, today: date
+    ):
+        """A failed sync must not be cached as fresh — the next read retries."""
+        end = today - timedelta(days=1)
+        start = end - timedelta(days=4)
+        cache_start = start - LOOKBACK
+        store.write_bars(
+            "AAPL",
+            [
+                _bar(cache_start + timedelta(days=i))
+                for i in range((end - cache_start).days + 1)
+            ],
+        )
+        service._polygon.fetch_splits = AsyncMock(
+            side_effect=PolygonError("Polygon HTTP 429 for AAPL")
+        )
+
+        await service.get_bars("AAPL", start, end)
+        service._polygon.fetch_splits.reset_mock()
+        await service.get_bars("AAPL", start, end)
+
+        service._polygon.fetch_splits.assert_called_once()
+
     async def test_action_sync_is_throttled_within_the_ttl(
         self, service: MarketDataService, store: MarketBarsStore, today: date
     ):
@@ -291,6 +342,68 @@ class TestBackfillWindow:
 
 class TestInteriorGaps:
     """A hole between two disjoint cached spans must not stay permanent."""
+
+    async def test_single_missing_session_is_refetched(
+        self, service: MarketDataService, store: MarketBarsStore, today: date
+    ):
+        """One missing trading day is a hole, not a closure.
+
+        The calendar knows the exchange held a session on that date, so
+        a cache that skips it is missing data — however short the gap
+        around it is.
+        """
+        end = today - timedelta(days=1)
+        start = end - timedelta(days=30)
+        cache_start = start - LOOKBACK
+
+        sessions = service._calendar.sessions_in_range(cache_start, end)
+        in_window = [d for d in sessions if start <= d <= end]
+        assert len(in_window) >= 5
+        hole = in_window[len(in_window) // 2]
+
+        store.write_bars(
+            "AAPL", [_bar(d) for d in sessions if d != hole]
+        )
+        service._polygon.fetch_daily_bars = AsyncMock(
+            return_value=[_bar(d) for d in sessions]
+        )
+
+        result = await service.get_bars("AAPL", start, end)
+
+        dates = [b["date"] for b in result["bars"]]
+        assert hole in dates, "the missing trading day was never refetched"
+
+    async def test_market_holiday_is_not_treated_as_a_hole(
+        self, service: MarketDataService, store: MarketBarsStore, today: date
+    ):
+        """A weekday the exchange did not trade is a closure, not a hole.
+
+        A real cache holds the sessions and nothing else, so the
+        holidays inside the window leave gaps. Those gaps are not
+        missing data and must not trigger a whole-range refetch.
+        """
+        end = today - timedelta(days=1)
+        start = end - timedelta(days=60)
+        cache_start = start - LOOKBACK
+
+        sessions = service._calendar.sessions_in_range(cache_start, end)
+        assert any(
+            (b - a).days > 2 for a, b in zip(sessions, sessions[1:])
+        ), "the test window must contain a market closure"
+
+        store.write_bars("AAPL", [_bar(d) for d in sessions])
+        service._polygon.fetch_daily_bars = AsyncMock(return_value=[])
+
+        result = await service.get_bars("AAPL", start, end)
+
+        for call in service._polygon.fetch_daily_bars.call_args_list:
+            fetched_start, fetched_end = call.args[1:]
+            assert not (
+                fetched_start <= cache_start and fetched_end >= end
+            ), "a holiday closure must not trigger a whole-range refetch"
+
+        returned = {b["date"] for b in result["bars"]}
+        assert {d for d in sessions if start <= d <= end} <= returned
 
     async def test_disjoint_cached_spans_are_refetched(
         self, service: MarketDataService, store: MarketBarsStore, today: date

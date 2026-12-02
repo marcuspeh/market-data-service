@@ -2,9 +2,9 @@
 
 The service needs to answer "did the exchange trade on this date?" for
 several reasons that used to be answered by guesswork: the interior-gap
-detection in :mod:`app.services.market_data_service` guesses from a
-calendar-day span, and downstream consumers keep their own hand-typed copy
-of the holiday list.
+detection in :mod:`app.services.market_data_service` has to tell a market
+closure apart from a missing bar, and downstream consumers keep their own
+hand-typed copy of the holiday list.
 
 This module wraps :mod:`exchange_calendars` (the ``XNYS`` calendar) and
 answers for a single calendar date:
@@ -13,6 +13,10 @@ answers for a single calendar date:
 * whether the date was a market holiday (``is_holiday``),
 * whether the session was shortened (``is_early_close``),
 * and when the session opened and closed.
+
+It also answers for a *range* of dates: :meth:`MarketCalendar.sessions_in_range`
+lists the sessions between two dates, which is what tells a market closure
+apart from a missing bar.
 
 The library is a pure, offline, deterministic rules engine — no network
 call, no API key — so the calendar is built in-process rather than fetched
@@ -200,6 +204,24 @@ class MarketCalendar:
             opens = opens.astimezone(tz)
             closes = closes.astimezone(tz)
         return opens, closes
+
+    def sessions_in_range(self, start: date, end: date) -> list[date]:
+        """The exchange sessions between ``start`` and ``end``, inclusive.
+
+        The range is clamped to the calendar's supported window, so a
+        range that reaches past either end answers for the covered part
+        instead of raising. Days the exchange did not trade are simply
+        absent from the result — a weekend or a holiday is not a
+        session, so it never shows up as missing data.
+        """
+        if end < start:
+            return []
+        first, last = self.supported_range
+        start = max(start, first)
+        end = min(end, last)
+        if end < start:
+            return []
+        return [ts.date() for ts in self.calendar.sessions_in_range(start, end)]
 
     def describe(self, d: date) -> dict[str, Any]:
         """Describe the market session for a single calendar date.

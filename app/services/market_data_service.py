@@ -33,6 +33,7 @@ from app.services.adjustments import (
 )
 from app.services.corporate_actions_store import CorporateActionsStore
 from app.services.market_bars_store import MarketBarsStore
+from app.services.market_calendar import MarketCalendar
 
 log = client()
 
@@ -42,13 +43,6 @@ LOOKBACK = timedelta(days=10)
 
 #: Trailing window the daily backfill refreshes corporate actions over.
 ACTION_REFRESH_DAYS = 30
-
-#: Widest run of consecutive non-trading days in the US market calendar.
-#: The longest closure is the Christmas/New Year cluster (Dec 24-26 plus a
-#: weekend = 4 non-trading days), so two consecutive bars are never more
-#: than 5 calendar days apart. A wider span means real bars are missing
-#: and the range has to be refetched.
-MAX_CLOSURE_SPAN_DAYS = 5
 
 #: How long a corporate-action sync counts as fresh for a ticker. Actions
 #: are re-synced on every read because a split or dividend can be declared
@@ -65,6 +59,7 @@ class MarketDataService:
         actions_store: CorporateActionsStore | None = None,
         polygon: PolygonClient | None = None,
         longbridge: LongbridgeClient | None = None,
+        calendar: MarketCalendar | None = None,
     ) -> None:
         self._settings = settings
         self._store = store or MarketBarsStore(settings.market_data_dir)
@@ -73,6 +68,9 @@ class MarketDataService:
         )
         self._polygon = polygon or PolygonClient(settings)
         self._longbridge = longbridge or LongbridgeClient(settings)
+        self._calendar = calendar or MarketCalendar(
+            settings.market_calendar_name
+        )
         self._store.ensure_raw_basis()
         #: Monotonic timestamp of the last corporate-action sync per ticker.
         self._action_synced_at: dict[str, float] = {}
@@ -147,7 +145,16 @@ class MarketDataService:
             # backfill: a split or dividend can be declared at any time, so
             # a warm cache must still pick it up. The TTL stops a burst of
             # requests from turning into a burst of upstream calls.
-            await self._sync_actions(ticker, cache_start, action_end)
+            #
+            # A failed sync is not fatal: the bars are cached either way,
+            # so they are served with the actions already on disk rather
+            # than failing the read because the actions endpoint is down.
+            try:
+                await self._sync_actions(ticker, cache_start, action_end)
+            except PolygonError as e:
+                log.error(
+                    "Corporate action refresh failed for %s: %s", ticker, e
+                )
 
             rows.extend(
                 {**row, "source": "cache"}
@@ -467,31 +474,28 @@ class MarketDataService:
     def _has_interior_gap(
         self, dates: list[date], start: date, end: date
     ) -> bool:
-        """True when the cached bars have a hole overlapping ``start..end``.
+        """True when a session the exchange held is missing from the cache.
 
-        A genuine market closure never spans more than
-        :data:`MAX_CLOSURE_SPAN_DAYS` calendar days, so a wider gap
-        between two consecutive cached bars means bars are missing — the
-        cache holds two disjoint spans rather than one history.
+        The calendar decides what a hole is: a session the exchange held
+        that the cache does not hold is missing data, whatever the bars
+        around it look like. A weekend or a holiday simply has no
+        session, so it never reads as a hole.
 
         ``dates`` must cover the ticker's *whole* cached extent, not just
-        ``start..end``: a hole sitting just outside the requested window
-        still matters when the window begins part-way into the cache.
+        ``start..end``. Only the sessions inside the cached span are
+        considered, so a session the cache never held — an uncovered
+        edge — is not mistaken for a hole, while one inside it always
+        is.
         """
         if len(dates) < 2:
             # Fewer than two bars can't have an interior gap.
             return False
 
-        for previous, current in zip(dates, dates[1:]):
-            if (current - previous).days <= MAX_CLOSURE_SPAN_DAYS:
-                continue
-            # The hole spans ``previous + 1 .. current - 1``. It matters
-            # only if the requested window reaches into it.
-            hole_start = previous + timedelta(days=1)
-            hole_end = current - timedelta(days=1)
-            if hole_start <= end and start <= hole_end:
-                return True
-        return False
+        cached = set(dates)
+        sessions = self._calendar.sessions_in_range(
+            max(start, dates[0]), min(end, dates[-1])
+        )
+        return any(session not in cached for session in sessions)
 
     @staticmethod
     def _bar_date_ny(bar: dict[str, Any]) -> date:
