@@ -50,11 +50,6 @@ ACTION_REFRESH_DAYS = 30
 #: and the range has to be refetched.
 MAX_CLOSURE_SPAN_DAYS = 5
 
-#: How many symbols of a batch are fetched at the same time. A batch is
-#: fan-out over Polygon/Longbridge, so it is bounded to keep the upstream
-#: from seeing a burst of concurrent requests.
-MAX_CONCURRENT_FETCHES = 8
-
 #: How long a corporate-action sync counts as fresh for a ticker. Actions
 #: are re-synced on every read because a split or dividend can be declared
 #: at any time; the TTL keeps a burst of requests from turning into a burst
@@ -84,6 +79,13 @@ class MarketDataService:
         #: The window each ticker's last action sync covered.
         self._action_synced_window: dict[str, tuple[date, date]] = {}
 
+    async def aclose(self) -> None:
+        """Release the upstream connections this service holds."""
+        try:
+            await self._polygon.aclose()
+        except Exception as e:  # noqa: BLE001 — shutdown must not raise
+            log.warn("Closing the upstream client failed: %s", e)
+
     async def get_bars(
         self,
         ticker: str,
@@ -107,7 +109,14 @@ class MarketDataService:
 
         if start <= historical_end:
             cache_start = start - LOOKBACK
-            extent = self._store.cached_extent(ticker, before=today)
+            window = await asyncio.to_thread(
+                self._store.read_window,
+                ticker,
+                cache_start,
+                historical_end,
+                before=today,
+            )
+            extent = window.extent
             backfill = self._backfill_window(cache_start, historical_end, extent)
 
             # A hole inside the cached extent needs the whole range
@@ -115,17 +124,24 @@ class MarketDataService:
             # place. This is checked *before* the edge logic, because the
             # edge logic always returns a window whenever the request
             # reaches past either end of the cache.
-            if self._has_interior_gap(
-                ticker, cache_start, historical_end, extent
-            ):
+            if self._has_interior_gap(window.dates, cache_start, historical_end):
                 backfill = (cache_start, historical_end)
-            elif backfill is None:
-                backfill = None
 
             if backfill is not None:
                 backfilled_bars = await self._backfill_bars(
                     ticker, backfill[0], backfill[1], today
                 )
+                if backfilled_bars:
+                    # The backfill wrote bars the response has to carry,
+                    # and the read above predates them — so the window is
+                    # read again once the cache has moved on.
+                    window = await asyncio.to_thread(
+                        self._store.read_window,
+                        ticker,
+                        cache_start,
+                        historical_end,
+                        before=today,
+                    )
 
             # Corporate actions are refreshed independently of the bar
             # backfill: a split or dividend can be declared at any time, so
@@ -133,10 +149,9 @@ class MarketDataService:
             # requests from turning into a burst of upstream calls.
             await self._sync_actions(ticker, cache_start, action_end)
 
-            cached = self._store.read_range(ticker, cache_start, historical_end)
             rows.extend(
                 {**row, "source": "cache"}
-                for row in cached
+                for row in window.rows
                 if row["date"] < today
             )
 
@@ -170,7 +185,9 @@ class MarketDataService:
             else:
                 log.info("Longbridge returned no bar for %s today", ticker)
 
-        actions = self._actions.read(ticker, start - LOOKBACK, action_end)
+        actions = await asyncio.to_thread(
+            self._actions.read, ticker, start - LOOKBACK, action_end
+        )
         adjusted = apply_adjustments(rows, actions)
         # ``rows`` may include the pre-window lookback used to size a
         # dividend that opens the window; only the window is returned.
@@ -197,7 +214,7 @@ class MarketDataService:
         symbol failing upstream is reported on its own (in ``errors``)
         instead of failing the whole batch.
         """
-        semaphore = asyncio.Semaphore(MAX_CONCURRENT_FETCHES)
+        semaphore = asyncio.Semaphore(self._settings.max_concurrent_fetches)
 
         async def fetch(ticker: str) -> dict[str, Any] | Exception:
             async with semaphore:
@@ -238,7 +255,7 @@ class MarketDataService:
             log.info("Polygon returned no bar for %s on %s", ticker, yesterday)
             return 0
 
-        self._store.write_bars(ticker, bars)
+        await asyncio.to_thread(self._store.write_bars, ticker, bars)
         try:
             await self._sync_actions(
                 ticker, today - timedelta(days=ACTION_REFRESH_DAYS), today
@@ -263,7 +280,9 @@ class MarketDataService:
         today = Settings.now_ny_date()
         historical_end = today - timedelta(days=1)
 
-        extent = self._store.cached_extent(ticker, before=today)
+        extent = await asyncio.to_thread(
+            self._store.cached_extent, ticker, before=today
+        )
         if extent is None:
             log.info("No cached bars for %s; nothing to reconcile", ticker)
             return {
@@ -290,12 +309,23 @@ class MarketDataService:
                 "error": str(e),
             }
 
-        actions_stored = self._actions.upsert(ticker, fetched)
+        actions_stored = await asyncio.to_thread(
+            self._actions.upsert, ticker, fetched
+        )
 
         bars_written = 0
-        if last < historical_end or self._has_interior_gap(
-            ticker, first, historical_end, extent
-        ):
+        has_gap = False
+        if last >= historical_end:
+            # The cache already reaches the end of the window, so the
+            # interior is what decides whether a refetch is needed.
+            cached_dates = await asyncio.to_thread(
+                self._store.cached_dates, ticker, first, last
+            )
+            has_gap = self._has_interior_gap(
+                cached_dates, first, historical_end
+            )
+
+        if last < historical_end or has_gap:
             try:
                 if last < historical_end:
                     bars_written = await self._backfill_bars(
@@ -361,7 +391,7 @@ class MarketDataService:
         # persisted (today's bar is served live from Longbridge).
         persistable = [b for b in polygon_bars if self._bar_date_ny(b) < today]
         if persistable:
-            self._store.write_bars(ticker, persistable)
+            await asyncio.to_thread(self._store.write_bars, ticker, persistable)
         return len(persistable)
 
     async def _fetch_actions(
@@ -406,7 +436,7 @@ class MarketDataService:
             return 0
 
         actions = await self._fetch_actions(ticker, start, end)
-        stored = self._actions.upsert(ticker, actions)
+        stored = await asyncio.to_thread(self._actions.upsert, ticker, actions)
         self._action_synced_at[ticker] = now
         self._action_synced_window[ticker] = (start, end)
         return stored
@@ -435,7 +465,7 @@ class MarketDataService:
         return None
 
     def _has_interior_gap(
-        self, ticker: str, start: date, end: date, extent: tuple[date, date] | None
+        self, dates: list[date], start: date, end: date
     ) -> bool:
         """True when the cached bars have a hole overlapping ``start..end``.
 
@@ -444,20 +474,15 @@ class MarketDataService:
         between two consecutive cached bars means bars are missing — the
         cache holds two disjoint spans rather than one history.
 
-        The scan covers the ticker's *whole* cached extent, not just
+        ``dates`` must cover the ticker's *whole* cached extent, not just
         ``start..end``: a hole sitting just outside the requested window
         still matters when the window begins part-way into the cache.
         """
-        if extent is None:
-            return False
-
-        first, last = extent
-        cached = self._store.cached_dates(ticker, first, last)
-        if len(cached) < 2:
+        if len(dates) < 2:
             # Fewer than two bars can't have an interior gap.
             return False
 
-        for previous, current in zip(cached, cached[1:]):
+        for previous, current in zip(dates, dates[1:]):
             if (current - previous).days <= MAX_CLOSURE_SPAN_DAYS:
                 continue
             # The hole spans ``previous + 1 .. current - 1``. It matters

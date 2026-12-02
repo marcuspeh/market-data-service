@@ -1,6 +1,7 @@
 """Tests for the per-ticker CorporateActionsStore."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 from pathlib import Path
 from typing import Any
@@ -126,3 +127,47 @@ class TestRead:
             }
         ]
         assert store.read("AAPL", D3, D3) == []
+
+
+class TestConcurrentWrites:
+    """Two writers of the same ticker must not lose each other's rows.
+
+    ``upsert`` reads the ticker's file and writes it back, so two
+    concurrent upserts of the same ticker have to be serialised — the
+    second one has to see the first one's records. The services that run
+    in one process (the API's and the schedulers') write to the same
+    cache directory, so the guard is shared between store instances.
+    """
+
+    def test_concurrent_upserts_of_one_ticker_keep_every_record(
+        self, tmp_path: Path
+    ):
+        store = CorporateActionsStore(tmp_path / "corporate_actions")
+        other = CorporateActionsStore(tmp_path / "corporate_actions")
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [
+                pool.submit(store.upsert, "AAPL", [_dividend(D1, 0.25)]),
+                pool.submit(other.upsert, "AAPL", [_dividend(D2, 0.5)]),
+            ]
+            for future in futures:
+                future.result()
+
+        stored = store.read("AAPL", D1, D3)
+        assert {a["date"] for a in stored} == {D1, D2}
+
+    def test_concurrent_upserts_of_different_tickers_keep_every_record(
+        self, tmp_path: Path
+    ):
+        store = CorporateActionsStore(tmp_path / "corporate_actions")
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [
+                pool.submit(store.upsert, "AAPL", [_dividend(D1, 0.25)]),
+                pool.submit(store.upsert, "MSFT", [_dividend(D1, 0.75)]),
+            ]
+            for future in futures:
+                future.result()
+
+        assert len(store.read("AAPL", D1, D3)) == 1
+        assert len(store.read("MSFT", D1, D3)) == 1

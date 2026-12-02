@@ -62,6 +62,7 @@ class FakeSettings:
 
     polygon_api_key: str = "test-key"
     polygon_base_url: str = "https://api.polygon.io"
+    max_concurrent_fetches: int = 32
     app_port: int = 3556
     market_calendar_name: str = "XNYS"
     longbridge_app_key: str = "test-app-key"

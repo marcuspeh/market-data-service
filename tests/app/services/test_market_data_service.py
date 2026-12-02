@@ -344,11 +344,16 @@ class TestInteriorGaps:
         # A weekend gap must never trigger a whole-range refetch — that
         # is the signature of the interior-hole path. The edge logic may
         # still ask for the non-trading days *before* the first cached
-        # bar (when the lookback start lands on a weekend), so the
-        # assertion is that no fetch spans the covered range.
+        # bar (when the lookback start lands on a weekend), or for the
+        # ones *after* the last cached bar (when the window ends on a
+        # weekend), so the assertion is that no fetch spans the whole
+        # covered range.
         for call in service._polygon.fetch_daily_bars.call_args_list:
             fetched_start, fetched_end = call.args[1:]
-            assert fetched_end < end, (
+            spans_covered_range = (
+                fetched_start <= cache_start and fetched_end >= end
+            )
+            assert not spans_covered_range, (
                 "a weekend gap must not trigger a whole-range refetch"
             )
 
@@ -795,3 +800,28 @@ class TestBatch:
         assert len(outcome["errors"]) == 1
         assert outcome["errors"][0]["ticker"] == "MSFT"
         assert isinstance(outcome["errors"][0]["error"], PolygonError)
+
+
+class TestShutdown:
+    """Releasing the upstream client must never raise.
+
+    The service's ``aclose`` runs during app shutdown. A failure there
+    would abort the rest of the shutdown and strand the other HTTP
+    connection pools.
+    """
+
+    async def test_aclose_survives_a_stubbed_polygon(
+        self, service: MarketDataService
+    ):
+        # The stub's ``aclose`` is not awaitable, so awaiting it directly
+        # would raise TypeError.
+        await service.aclose()
+
+    async def test_aclose_closes_the_polygon_client(
+        self, service: MarketDataService
+    ):
+        service._polygon.aclose = AsyncMock()
+
+        await service.aclose()
+
+        service._polygon.aclose.assert_awaited_once()

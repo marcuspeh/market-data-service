@@ -30,6 +30,14 @@ class Settings(BaseSettings):
     polygon_api_key: str = Field(default="")
     polygon_base_url: str = Field(default="https://api.polygon.io")
 
+    # How many symbols of a batch are fetched at the same time. A batch is
+    # a fan-out over Polygon/Longbridge, so it is bounded to keep the
+    # upstream from seeing a burst of concurrent requests. Lower it on a
+    # tier with a low request rate limit — Polygon's free tier allows
+    # 5 requests per minute. The floor is 1: a batch semaphore of 0
+    # would never release and the request would hang.
+    max_concurrent_fetches: int = Field(default=32, ge=1, le=256)
+
     # Exchange calendar backing /market-calendar. "XNYS" is the US
     # equities calendar; exchange_calendars aliases NYSE / NASDAQ / XNAS
     # to it, so the three are interchangeable.

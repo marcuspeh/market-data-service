@@ -4,6 +4,7 @@ from fastapi import FastAPI
 
 from app.api.constituents import router as constituents_router
 from app.api.market_calendar import router as market_calendar_router
+from app.api.market_data import aclose as close_market_data_api
 from app.api.market_data import router as market_data_router
 from app.logging_setup import client, setup_logging, shutdown_logging
 from app.middleware.access_log import AccessLogMiddleware
@@ -36,11 +37,44 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
-        if scheduler is not None:
-            scheduler.stop()
-        if reconcile_scheduler is not None:
-            reconcile_scheduler.stop()
+        await _release(scheduler, reconcile_scheduler)
         shutdown_logging()
+
+
+async def _release(
+    scheduler: ConstituentsScheduler | None,
+    reconcile_scheduler: ReconcileScheduler | None,
+) -> None:
+    """Stop the schedulers and release the upstream HTTP connections.
+
+    Each step is guarded independently: one failure — a scheduler that
+    never started, say — must not strand the other connection pools.
+    """
+    steps = (
+        ("constituents scheduler", lambda: _close_scheduler(scheduler)),
+        ("reconciliation scheduler", lambda: _close_scheduler(reconcile_scheduler)),
+        ("market data API", close_market_data_api),
+    )
+    for label, step in steps:
+        try:
+            await step()
+        except Exception as e:  # noqa: BLE001 — shutdown must not raise
+            log.error("Releasing the %s failed: %s", label, e)
+
+
+async def _close_scheduler(scheduler) -> None:
+    """Stop one scheduler and release the service it owns.
+
+    The two are guarded separately: a scheduler that fails to stop must
+    still have its service's connections released.
+    """
+    if scheduler is None:
+        return
+    try:
+        scheduler.stop()
+    except Exception as e:  # noqa: BLE001 — shutdown must not raise
+        log.error("Stopping the scheduler failed: %s", e)
+    await scheduler.aclose()
 
 
 app = FastAPI(title="Market Data Service", lifespan=lifespan)

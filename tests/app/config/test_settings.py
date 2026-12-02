@@ -4,6 +4,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
 from app.config.settings import Settings
 
@@ -66,3 +67,25 @@ class TestEnvOverrides:
         monkeypatch.setenv("POLYGON_API_KEY", "envkey")
         s = _settings()
         assert s.polygon_api_key == "envkey"
+
+
+class TestMaxConcurrentFetches:
+    def test_default(self):
+        assert _settings().max_concurrent_fetches == 32
+
+    def test_env_override(self, monkeypatch: pytest.MonkeyPatch):
+        monkeypatch.setenv("MAX_CONCURRENT_FETCHES", "8")
+        assert _settings().max_concurrent_fetches == 8
+
+    def test_zero_is_rejected(self):
+        """A semaphore of 0 would never release — the batch would hang."""
+        with pytest.raises(ValidationError):
+            _settings(max_concurrent_fetches=0)
+
+    def test_negative_is_rejected(self):
+        with pytest.raises(ValidationError):
+            _settings(max_concurrent_fetches=-1)
+
+    def test_absurd_value_is_rejected(self):
+        with pytest.raises(ValidationError):
+            _settings(max_concurrent_fetches=100_000)

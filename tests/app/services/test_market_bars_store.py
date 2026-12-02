@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timezone
 from pathlib import Path
 
@@ -258,6 +259,144 @@ class TestCachedDates:
         ) == []
 
 
+class TestReadWindow:
+    """One pass over the cache answers extent, dates and rows together."""
+
+    def test_empty_for_unknown_ticker(self, store: MarketBarsStore):
+        window = store.read_window(
+            "AAPL", date(2024, 6, 1), date(2024, 6, 5)
+        )
+        assert window.extent is None
+        assert window.dates == []
+        assert window.rows == []
+
+    def test_agrees_with_the_individual_reads(self, store: MarketBarsStore):
+        store.write_bars("AAPL", [
+            _bar(_ts_for_ny(date(2024, 6, 1))),
+            _bar(_ts_for_ny(date(2024, 6, 3))),
+        ])
+        store.write_bars("AAPL", [
+            _bar(_ts_for_ny(date(2025, 6, 1))),
+        ])
+
+        window = store.read_window(
+            "AAPL", date(2024, 6, 1), date(2024, 12, 31)
+        )
+
+        assert window.extent == store.cached_extent("AAPL")
+        first, last = window.extent
+        assert window.dates == store.cached_dates("AAPL", first, last)
+        assert window.rows == store.read_range(
+            "AAPL", date(2024, 6, 1), date(2024, 12, 31)
+        )
+
+    def test_rows_are_limited_to_the_requested_range(
+        self, store: MarketBarsStore
+    ):
+        store.write_bars("AAPL", [
+            _bar(_ts_for_ny(date(2024, 6, 1))),
+            _bar(_ts_for_ny(date(2024, 6, 3))),
+            _bar(_ts_for_ny(date(2024, 6, 5))),
+        ])
+
+        window = store.read_window(
+            "AAPL", date(2024, 6, 2), date(2024, 6, 5)
+        )
+
+        assert [row["date"] for row in window.rows] == [
+            date(2024, 6, 3),
+            date(2024, 6, 5),
+        ]
+        # The extent still spans the whole cache, not just the range.
+        assert window.extent == (date(2024, 6, 1), date(2024, 6, 5))
+
+    def test_before_excludes_later_dates_from_extent_and_dates(
+        self, store: MarketBarsStore
+    ):
+        store.write_bars("AAPL", [
+            _bar(_ts_for_ny(date(2024, 6, 1))),
+            _bar(_ts_for_ny(date(2025, 6, 1))),
+        ])
+
+        window = store.read_window(
+            "AAPL", date(2024, 1, 1), date(2025, 12, 31),
+            before=date(2025, 1, 1),
+        )
+
+        assert window.extent == (date(2024, 6, 1), date(2024, 6, 1))
+        assert window.dates == [date(2024, 6, 1)]
+
+    def test_before_does_not_drop_rows_from_an_in_range_year(
+        self, store: MarketBarsStore
+    ):
+        """``before`` scopes the extent and the dates, not the rows.
+
+        The rows stay those of :meth:`read_range` — the caller filters
+        them, so a bar the cache holds is never silently lost.
+        """
+        store.write_bars("AAPL", [_bar(_ts_for_ny(date(2024, 6, 1)))])
+
+        window = store.read_window(
+            "AAPL", date(2024, 1, 1), date(2024, 12, 31),
+            before=date(2024, 6, 2),
+        )
+
+        assert window.rows == store.read_range(
+            "AAPL", date(2024, 1, 1), date(2024, 12, 31)
+        )
+        assert len(window.rows) == 1
+
+    def test_before_that_excludes_every_date_still_returns_the_rows(
+        self, store: MarketBarsStore
+    ):
+        """An empty extent does not mean an empty result.
+
+        Every cached bar is later than ``before``, so the extent and the
+        date list are empty — but the rows of the requested range are
+        still the ones :meth:`read_range` returns.
+        """
+        store.write_bars("AAPL", [_bar(_ts_for_ny(date(2024, 6, 1)))])
+
+        window = store.read_window(
+            "AAPL", date(2024, 1, 1), date(2024, 12, 31),
+            before=date(2024, 1, 1),
+        )
+
+        assert window.extent is None
+        assert window.dates == []
+        assert window.rows == store.read_range(
+            "AAPL", date(2024, 1, 1), date(2024, 12, 31)
+        )
+        assert len(window.rows) == 1
+
+    def test_rows_include_bars_from_years_outside_the_range(
+        self, store: MarketBarsStore
+    ):
+        """A range covering one year still reports the whole extent."""
+        store.write_bars("AAPL", [_bar(_ts_for_ny(date(2023, 6, 1)))])
+        store.write_bars("AAPL", [_bar(_ts_for_ny(date(2024, 6, 1)))])
+
+        window = store.read_window(
+            "AAPL", date(2024, 1, 1), date(2024, 12, 31)
+        )
+
+        assert window.extent == (date(2023, 6, 1), date(2024, 6, 1))
+        assert [row["date"] for row in window.rows] == [date(2024, 6, 1)]
+
+    def test_inverted_range_returns_no_rows_but_the_real_extent(
+        self, store: MarketBarsStore
+    ):
+        store.write_bars("AAPL", [_bar(_ts_for_ny(date(2024, 6, 1)))])
+
+        window = store.read_window(
+            "AAPL", date(2024, 6, 5), date(2024, 6, 1)
+        )
+
+        assert window.rows == []
+        # The extent still describes the cache, matching ``cached_extent``.
+        assert window.extent == store.cached_extent("AAPL")
+
+
 class TestAtomicWrites:
     def test_concurrent_writers_use_distinct_temp_files(
         self, store: MarketBarsStore, monkeypatch: pytest.MonkeyPatch
@@ -330,3 +469,56 @@ class TestDeleteTicker:
         assert store.list_years("AAPL") == []
         # Other tickers are untouched.
         assert store.list_years("MSFT") == [2025]
+
+
+class TestConcurrentWrites:
+    """Two writers of one ticker must not lose each other's bars.
+
+    ``write_bars`` merges into the ticker's yearly file — it reads it,
+    drops the rows it replaces and writes the result back — so two
+    concurrent writers of the same ticker have to be serialised.
+    """
+
+    def test_concurrent_writes_of_one_ticker_keep_every_bar(
+        self, tmp_path: Path
+    ):
+        store = MarketBarsStore(tmp_path / "market")
+        other = MarketBarsStore(tmp_path / "market")
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [
+                pool.submit(store.write_bars, "AAPL", [
+                    _bar(_ts_for_ny(date(2024, 6, 1)))
+                ]),
+                pool.submit(other.write_bars, "AAPL", [
+                    _bar(_ts_for_ny(date(2024, 6, 3)))
+                ]),
+            ]
+            for future in futures:
+                future.result()
+
+        stored = store.read_range("AAPL", date(2024, 6, 1), date(2024, 6, 5))
+        assert {row["date"] for row in stored} == {
+            date(2024, 6, 1),
+            date(2024, 6, 3),
+        }
+
+    def test_concurrent_writes_of_different_tickers_keep_every_bar(
+        self, tmp_path: Path
+    ):
+        store = MarketBarsStore(tmp_path / "market")
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [
+                pool.submit(store.write_bars, "AAPL", [
+                    _bar(_ts_for_ny(date(2024, 6, 1)))
+                ]),
+                pool.submit(store.write_bars, "MSFT", [
+                    _bar(_ts_for_ny(date(2024, 6, 1)))
+                ]),
+            ]
+            for future in futures:
+                future.result()
+
+        assert len(store.read_range("AAPL", date(2024, 6, 1), date(2024, 6, 5))) == 1
+        assert len(store.read_range("MSFT", date(2024, 6, 1), date(2024, 6, 5))) == 1

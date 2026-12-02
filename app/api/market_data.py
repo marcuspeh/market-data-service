@@ -45,6 +45,11 @@ def _error_status(exc: Exception) -> int:
     return 500
 
 
+async def aclose() -> None:
+    """Release the upstream connections held by this module's service."""
+    await _service.aclose()
+
+
 @router.get("/market-data/{ticker}", response_model=BarsResponseOut)
 async def get_market_data(
     ticker: str = Path(..., description="Stock / ETF ticker symbol, e.g. AAPL"),

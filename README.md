@@ -112,6 +112,7 @@ All settings come from environment variables (or a `.env` file via
 | `DATA_DIR` | `./data` | Root for parquet cache (`market/`, `corporate_actions/`, `constituents/`) |
 | `POLYGON_API_KEY` | _empty_ | Polygon.io API key |
 | `POLYGON_BASE_URL` | `https://api.polygon.io` | Override Polygon base URL (commented in `.env.example`) |
+| `MAX_CONCURRENT_FETCHES` | `32` | Symbols of a batch fetched at the same time; also sizes each service's HTTP connection pool. Lower it on a tier with a low request rate limit — Polygon's free tier allows 5 requests/minute |
 | `MARKET_CALENDAR_NAME` | `XNYS` | Exchange calendar backing `/market-calendar` (aliases: `NYSE`, `NASDAQ`, `XNAS`) |
 | `LONGBRIDGE_APP_KEY` | _empty_ | Longbridge OpenAPI app key |
 | `LONGBRIDGE_APP_SECRET` | _empty_ | Longbridge OpenAPI app secret |

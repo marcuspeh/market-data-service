@@ -25,6 +25,36 @@ class PolygonClient:
     def __init__(self, settings: Settings, *, timeout: float = 15.0) -> None:
         self._settings = settings
         self._timeout = timeout
+        self._client: httpx.AsyncClient | None = None
+
+    def _http(self) -> httpx.AsyncClient:
+        """The shared HTTP client for this client instance.
+
+        One client is reused for every request. ``httpx.AsyncClient``
+        builds a fresh TLS context on construction (~15ms, re-reading the
+        CA bundle from disk) and its own connection pool, so creating one
+        per call makes a large batch pay that cost — plus a TCP and TLS
+        handshake — for every upstream request it makes.
+        """
+        if self._client is None:
+            concurrency = self._settings.max_concurrent_fetches
+            self._client = httpx.AsyncClient(
+                timeout=self._timeout,
+                limits=httpx.Limits(
+                    max_connections=concurrency + 4,
+                    max_keepalive_connections=concurrency,
+                ),
+            )
+        return self._client
+
+    async def aclose(self) -> None:
+        """Close the shared HTTP client and its connection pool."""
+        client = self._client
+        # Dropped before the close: a caller arriving mid-close would
+        # otherwise be handed the very client being closed.
+        self._client = None
+        if client is not None:
+            await client.aclose()
 
     async def fetch_daily_bars(
         self,
@@ -97,50 +127,50 @@ class PolygonClient:
         # Guards against a server that keeps handing back the same cursor.
         seen_urls: set[str] = set()
 
-        async with httpx.AsyncClient(timeout=self._timeout) as client:
-            while url:
-                if url in seen_urls:
-                    raise PolygonError(
-                        f"Polygon pagination loop detected for {ticker}: "
-                        f"{url} was already fetched"
-                    )
-                seen_urls.add(url)
+        client = self._http()
+        while url:
+            if url in seen_urls:
+                raise PolygonError(
+                    f"Polygon pagination loop detected for {ticker}: "
+                    f"{url} was already fetched"
+                )
+            seen_urls.add(url)
 
-                log.info("Polygon GET %s", url)
-                try:
-                    resp = await client.get(url, params=params, headers=headers)
-                    resp.raise_for_status()
-                except httpx.HTTPStatusError as e:
-                    raise PolygonError(
-                        f"Polygon HTTP {e.response.status_code} for {ticker}: "
-                        f"{e.response.text}"
-                    ) from e
-                except httpx.HTTPError as e:
-                    raise PolygonError(
-                        f"Polygon request for {ticker} failed: {e}"
-                    ) from e
-                payload = resp.json()
+            log.info("Polygon GET %s", url)
+            try:
+                resp = await client.get(url, params=params, headers=headers)
+                resp.raise_for_status()
+            except httpx.HTTPStatusError as e:
+                raise PolygonError(
+                    f"Polygon HTTP {e.response.status_code} for {ticker}: "
+                    f"{e.response.text}"
+                ) from e
+            except httpx.HTTPError as e:
+                raise PolygonError(
+                    f"Polygon request for {ticker} failed: {e}"
+                ) from e
+            payload = resp.json()
 
-                status = payload.get("status")
-                if status not in ("OK", "DELAYED"):
-                    raise PolygonError(
-                        f"Polygon returned status={status!r} for {ticker}: "
-                        f"{payload.get('error') or payload.get('message')}"
-                    )
+            status = payload.get("status")
+            if status not in ("OK", "DELAYED"):
+                raise PolygonError(
+                    f"Polygon returned status={status!r} for {ticker}: "
+                    f"{payload.get('error') or payload.get('message')}"
+                )
 
-                results.extend(payload.get("results") or [])
+            results.extend(payload.get("results") or [])
 
-                next_url = payload.get("next_url")
-                if next_url:
-                    # The next page already carries its own query string
-                    # (including the ``cursor``), so params must not be
-                    # resent. ``params=None`` — not ``{}`` — because httpx
-                    # *replaces* the query string when given an empty dict,
-                    # which would drop the cursor and make Polygon serve
-                    # page 1 again forever.
-                    url = next_url
-                    params = None
-                else:
-                    url = ""
+            next_url = payload.get("next_url")
+            if next_url:
+                # The next page already carries its own query string
+                # (including the ``cursor``), so params must not be
+                # resent. ``params=None`` — not ``{}`` — because httpx
+                # *replaces* the query string when given an empty dict,
+                # which would drop the cursor and make Polygon serve
+                # page 1 again forever.
+                url = next_url
+                params = None
+            else:
+                url = ""
 
         return results

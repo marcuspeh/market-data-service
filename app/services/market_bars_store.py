@@ -38,13 +38,13 @@ import math
 import shutil
 from datetime import date
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import pandas as pd
 
 from app.config.settings import ny_from_ts
 from app.logging_setup import client
-from app.services.parquet_io import write_parquet_atomic
+from app.services.parquet_io import file_lock, write_parquet_atomic
 
 log = client()
 
@@ -75,6 +75,19 @@ NULLABLE_COLUMNS = [VWAP_COL, TRADE_COUNT_COL]
 PRICE_BASIS = "raw"
 #: Root-level marker holding :data:`PRICE_BASIS`.
 BASIS_MARKER = ".price_basis"
+
+
+class CachedWindow(NamedTuple):
+    """What one pass over a ticker's cache yields.
+
+    ``extent`` is the (first, last) date of the cached bars, ``dates``
+    every cached bar date, and ``rows`` the cached bars that fall inside
+    the requested range.
+    """
+
+    extent: tuple[date, date] | None
+    dates: list[date]
+    rows: list[dict[str, Any]]
 
 
 class MarketBarsStore:
@@ -221,6 +234,81 @@ class MarketBarsStore:
         log.info("Deleted %d cached file(s) for %s", removed, ticker.upper())
         return removed
 
+    def read_window(
+        self,
+        ticker: str,
+        start: date,
+        end: date,
+        *,
+        before: date | None = None,
+    ) -> CachedWindow:
+        """Read a ticker's cache in a single pass.
+
+        Answers the three questions the read path asks of the cache — how
+        far it reaches, which dates it holds, and which rows fall inside
+        ``[start, end]`` — by opening each yearly file once instead of
+        once per question.
+
+        ``before`` restricts the extent and the date list to bars
+        strictly earlier than that date, so a stale intraday row can't
+        skew them. It does not restrict ``rows``: those are the bars in
+        the requested range, exactly as :meth:`read_range` returns them,
+        and the caller filters them as it sees fit.
+
+        Years outside the range only contribute to the extent and the
+        date list, so they are read date-only.
+        """
+        first: date | None = None
+        last: date | None = None
+        dates: set[date] = set()
+        rows: list[dict[str, Any]] = []
+        inverted = end < start
+
+        for year in self.list_years(ticker):
+            path = self.path_for(ticker, year)
+            if not path.exists():
+                continue
+            in_range = (not inverted) and start.year <= year <= end.year
+            df = (
+                pd.read_parquet(path)
+                if in_range
+                else pd.read_parquet(path, columns=[DATE_COL])
+            )
+            if df.empty:
+                continue
+
+            year_dates = pd.to_datetime(df[DATE_COL]).dt.date
+            if before is not None:
+                year_dates = year_dates[year_dates < before]
+
+            if not year_dates.empty:
+                year_first = year_dates.min()
+                year_last = year_dates.max()
+                first = year_first if first is None else min(first, year_first)
+                last = year_last if last is None else max(last, year_last)
+                dates.update(year_dates)
+
+            if in_range:
+                rows.extend(df.to_dict(orient="records"))
+
+        if first is None or last is None:
+            # No cached bar survives ``before`` — but the rows of the
+            # requested range are still the ones ``read_range`` returns,
+            # so they are reported alongside an empty extent.
+            extent = None
+        else:
+            extent = (first, last)
+
+        return CachedWindow(
+            extent=extent,
+            dates=sorted(dates),
+            rows=[
+                _normalise_row(row)
+                for row in rows
+                if start <= _row_date(row) <= end
+            ],
+        )
+
     def read_range(
         self,
         ticker: str,
@@ -232,28 +320,7 @@ class MarketBarsStore:
         Years missing from disk contribute nothing — they aren't errors.
         Caller decides what to backfill via :meth:`write_bars`.
         """
-        bars: list[dict[str, Any]] = []
-        for year in self._years_for_range(start, end):
-            path = self.path_for(ticker, year)
-            if not path.exists():
-                continue
-            df = pd.read_parquet(path)
-            bars.extend(df.to_dict(orient="records"))
-
-        if not bars:
-            return []
-
-        out: list[dict[str, Any]] = []
-        for row in bars:
-            d = row[DATE_COL]
-            # Row dates may be pandas/pyarrow date objects or strings; normalise.
-            if hasattr(d, "date"):
-                d = d.date()
-            elif isinstance(d, str):
-                d = date.fromisoformat(d)
-            if start <= d <= end:
-                out.append(_normalise_row(row))
-        return out
+        return self.read_window(ticker, start, end).rows
 
     def write_bars(
         self,
@@ -286,23 +353,28 @@ class MarketBarsStore:
     def _write_year(self, ticker: str, year: int, new_df: pd.DataFrame) -> None:
         path = self.path_for(ticker, year)
 
-        if path.exists():
-            existing = pd.read_parquet(path)
-            existing = existing[
-                ~existing[DATE_COL].isin(new_df[DATE_COL].tolist())
-            ]
-            combined = pd.concat([existing, new_df], ignore_index=True)
-        else:
-            combined = new_df
+        # Merging into the year's file reads it and writes it back, so
+        # the file's lock has to be held across both: two writers at once
+        # would each see the pre-merge file and the second write would
+        # drop the first's bars.
+        with file_lock(path):
+            if path.exists():
+                existing = pd.read_parquet(path)
+                existing = existing[
+                    ~existing[DATE_COL].isin(new_df[DATE_COL].tolist())
+                ]
+                combined = pd.concat([existing, new_df], ignore_index=True)
+            else:
+                combined = new_df
 
-        combined = combined.sort_values(DATE_COL).reset_index(drop=True)
-        combined[DATE_COL] = pd.to_datetime(combined[DATE_COL]).dt.date.astype(
-            "date32[pyarrow]"
-        )
-        combined[TIMESTAMP_COL] = combined[TIMESTAMP_COL].astype("int64")
+            combined = combined.sort_values(DATE_COL).reset_index(drop=True)
+            combined[DATE_COL] = pd.to_datetime(
+                combined[DATE_COL]
+            ).dt.date.astype("date32[pyarrow]")
+            combined[TIMESTAMP_COL] = combined[TIMESTAMP_COL].astype("int64")
 
-        path.parent.mkdir(parents=True, exist_ok=True)
-        write_parquet_atomic(combined, path)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            write_parquet_atomic(combined, path)
 
 
 def _bar_to_row(bar: dict[str, Any], ticker: str) -> dict[str, Any]:
@@ -336,6 +408,19 @@ def _normalise_row(row: dict[str, Any]) -> dict[str, Any]:
         if k in out and out[k] is not None and _is_nan(out[k]):
             out[k] = None
     return out
+
+
+def _row_date(row: dict[str, Any]) -> date:
+    """The bar date of a parquet row, normalised to a ``date``.
+
+    Row dates may be pandas/pyarrow date objects or strings.
+    """
+    d = row[DATE_COL]
+    if hasattr(d, "date"):
+        return d.date()
+    if isinstance(d, str):
+        return date.fromisoformat(d)
+    return d
 
 
 def _is_nan(v: Any) -> bool:

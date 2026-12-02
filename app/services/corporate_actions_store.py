@@ -27,7 +27,7 @@ from typing import Any
 import pandas as pd
 
 from app.logging_setup import client
-from app.services.parquet_io import write_parquet_atomic
+from app.services.parquet_io import file_lock, write_parquet_atomic
 
 log = client()
 
@@ -89,33 +89,38 @@ class CorporateActionsStore:
 
         path = self.path_for(ticker)
 
-        merged: dict[tuple[date, str], dict[str, Any]] = {}
-        if path.exists():
-            df = pd.read_parquet(path)
-            for row in df.to_dict(orient="records"):
-                d = _as_date(row.get(DATE_COL))
+        # The merge below reads the file and writes it back, so it has
+        # to hold the file's lock: two writers doing this at once would
+        # each see the pre-merge file and the second write would drop
+        # the first's records.
+        with file_lock(path):
+            merged: dict[tuple[date, str], dict[str, Any]] = {}
+            if path.exists():
+                df = pd.read_parquet(path)
+                for row in df.to_dict(orient="records"):
+                    d = _as_date(row.get(DATE_COL))
+                    if d is None:
+                        continue
+                    normalised = _normalise_row(row, d)
+                    merged[(d, normalised[KIND_COL])] = normalised
+
+            for action in actions:
+                d = _as_date(action.get(DATE_COL))
                 if d is None:
                     continue
-                normalised = _normalise_row(row, d)
+                normalised = _normalise_row(action, d)
                 merged[(d, normalised[KIND_COL])] = normalised
 
-        for action in actions:
-            d = _as_date(action.get(DATE_COL))
-            if d is None:
-                continue
-            normalised = _normalise_row(action, d)
-            merged[(d, normalised[KIND_COL])] = normalised
+            rows = sorted(
+                merged.values(), key=lambda a: (a[DATE_COL], a[KIND_COL])
+            )
+            out = pd.DataFrame(rows, columns=COLUMNS)
+            out[DATE_COL] = pd.to_datetime(out[DATE_COL]).dt.date.astype(
+                "date32[pyarrow]"
+            )
 
-        rows = sorted(
-            merged.values(), key=lambda a: (a[DATE_COL], a[KIND_COL])
-        )
-        out = pd.DataFrame(rows, columns=COLUMNS)
-        out[DATE_COL] = pd.to_datetime(out[DATE_COL]).dt.date.astype(
-            "date32[pyarrow]"
-        )
-
-        path.parent.mkdir(parents=True, exist_ok=True)
-        write_parquet_atomic(out, path)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            write_parquet_atomic(out, path)
 
         log.info(
             "Stored %d corporate action record(s) for %s",

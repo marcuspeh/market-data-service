@@ -52,6 +52,10 @@ class ConstituentsScheduler:
         self._scheduler.shutdown(wait=False)
         log.info("Constituents scheduler stopped")
 
+    async def aclose(self) -> None:
+        """Release the upstream connections held by the scheduler's service."""
+        await self._market_data.aclose()
+
     def _schedule_next_run(self) -> None:
         """Schedule the next run for 8:30 AM New York.
 

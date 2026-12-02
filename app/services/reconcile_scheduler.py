@@ -62,6 +62,10 @@ class ReconcileScheduler:
         self._scheduler.shutdown(wait=False)
         log.info("Reconciliation scheduler stopped")
 
+    async def aclose(self) -> None:
+        """Release the upstream connections held by the scheduler's service."""
+        await self._market_data.aclose()
+
     def _schedule_next_run(self) -> None:
         """Arm the weekly cron trigger."""
         trigger = CronTrigger(

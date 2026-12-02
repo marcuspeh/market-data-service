@@ -26,7 +26,7 @@ from typing import Any
 import pandas as pd
 
 from app.logging_setup import client
-from app.services.parquet_io import write_parquet_atomic
+from app.services.parquet_io import file_lock, write_parquet_atomic
 
 log = client()
 
@@ -158,19 +158,24 @@ class ConstituentsStore:
             }
         )
 
-        if path.exists():
-            existing = pd.read_parquet(path)
-            existing = existing[existing[DATE_COL] != snapshot_date]
-            combined = pd.concat([existing, new_rows], ignore_index=True)
-        else:
-            combined = new_rows
+        # The merge below reads the file and writes it back, so it holds
+        # the file's lock — two writers of the same snapshot would
+        # otherwise each see the pre-merge file and the second write
+        # would drop the first's rows.
+        with file_lock(path):
+            if path.exists():
+                existing = pd.read_parquet(path)
+                existing = existing[existing[DATE_COL] != snapshot_date]
+                combined = pd.concat([existing, new_rows], ignore_index=True)
+            else:
+                combined = new_rows
 
-        combined[DATE_COL] = pd.to_datetime(combined[DATE_COL]).dt.date.astype(
-            "date32[pyarrow]"
-        )
+            combined[DATE_COL] = pd.to_datetime(
+                combined[DATE_COL]
+            ).dt.date.astype("date32[pyarrow]")
 
-        path.parent.mkdir(parents=True, exist_ok=True)
-        write_parquet_atomic(combined, path)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            write_parquet_atomic(combined, path)
 
         log.info(
             "Wrote %d rows for %s on %s -> %s",

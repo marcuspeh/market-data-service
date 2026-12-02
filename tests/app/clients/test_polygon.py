@@ -251,6 +251,48 @@ class TestPagination:
         assert mock_get.call_count == 1
 
 
+class TestSharedHttpClient:
+    """One HTTP client is reused for every upstream call."""
+
+    async def test_one_client_serves_every_call(self, client: PolygonClient):
+        with patch.object(
+            httpx.AsyncClient,
+            "get",
+            AsyncMock(return_value=_ok_response({"status": "OK", "results": []})),
+        ):
+            await client.fetch_daily_bars(
+                "AAPL", date(2026, 7, 1), date(2026, 7, 2)
+            )
+            shared = client._http()
+            await client.fetch_splits("AAPL", date(2026, 7, 1), date(2026, 7, 2))
+            await client.fetch_dividends("AAPL", date(2026, 7, 1), date(2026, 7, 2))
+
+            assert client._http() is shared
+
+    async def test_aclose_closes_the_client_and_drops_it(
+        self, client: PolygonClient
+    ):
+        with patch.object(
+            httpx.AsyncClient,
+            "get",
+            AsyncMock(return_value=_ok_response({"status": "OK", "results": []})),
+        ):
+            await client.fetch_daily_bars(
+                "AAPL", date(2026, 7, 1), date(2026, 7, 2)
+            )
+        shared = client._http()
+
+        with patch.object(shared, "aclose", AsyncMock()) as mock_aclose:
+            await client.aclose()
+            mock_aclose.assert_awaited_once()
+
+        # A later call builds a fresh client rather than reusing a closed one.
+        assert client._http() is not shared
+
+    async def test_aclose_is_a_no_op_before_any_call(self, client: PolygonClient):
+        await client.aclose()
+
+
 class TestMissingApiKey:
     async def test_raises_when_api_key_is_empty(self, fake_settings: FakeSettings):
         fake_settings.polygon_api_key = ""
