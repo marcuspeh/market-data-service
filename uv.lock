@@ -215,7 +215,7 @@ wheels = [
 [[package]]
 name = "logging-sdk"
 version = "0.1.0"
-source = { git = "https://github.com/marcuspeh/logging.git?subdirectory=sdk%2Fpython&branch=main#71979cf483452f944dd4ead516e4c9679593d80a" }
+source = { git = "https://github.com/marcuspeh/logging.git?subdirectory=sdk%2Fpython&branch=main#5db08e8191094c620c48d86f0d5695518a3b6103" }
 dependencies = [
     { name = "confluent-kafka" },
 ]
