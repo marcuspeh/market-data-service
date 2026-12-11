@@ -6,7 +6,7 @@ These mirror the JSON shapes returned by the FastAPI app in
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date as _date, datetime, timezone
 from typing import Optional
 
@@ -51,6 +51,20 @@ class Bar:
 
 
 @dataclass
+class Segment:
+    """One issuer's run of bars inside a symbol's cached history.
+
+    A ticker symbol gets reused, so a symbol's history can cover two
+    companies. Each segment is one issuer's run, separated from the next
+    by a symbol-era boundary.
+    """
+
+    start: _date
+    end: _date
+    bars: int
+
+
+@dataclass
 class BarsResponse:
     """OHLCV bars for a ticker across a closed date range."""
 
@@ -59,6 +73,14 @@ class BarsResponse:
     to: _date
     backfilled_bars: int
     bars: list[Bar]
+    #: The issuers' runs of bars the requested window reaches into.
+    segments: list[Segment] = field(default_factory=list)
+    #: The segment the bars belong to. The bars of the other segments are
+    #: not served — they are a different security.
+    served_segment: Optional[Segment] = None
+    #: True when the requested window reaches into more than one segment,
+    #: so the bars of the other segments are withheld.
+    truncated: bool = False
 
     # Field aliases for round-tripping the API's JSON without renaming.
     # ``from`` is a Python keyword, so the wire name is exposed via the

@@ -14,6 +14,7 @@ from .models import (
     BatchBarsResponse,
     ConstituentsResponse,
     MarketCalendarResponse,
+    Segment,
     SymbolError,
 )
 
@@ -93,13 +94,29 @@ def _build_bar(payload: dict) -> Bar:
     )
 
 
+def _build_segment(payload: dict) -> Segment:
+    return Segment(
+        start=_parse_date(payload["start"]),
+        end=_parse_date(payload["end"]),
+        bars=int(payload.get("bars", 0)),
+    )
+
+
 def _build_bars_response(payload: dict) -> BarsResponse:
+    served = payload.get("served_segment")
     return BarsResponse(
         ticker=str(payload["ticker"]),
         from_=_parse_date(payload["from"]),
         to=_parse_date(payload["to"]),
         backfilled_bars=int(payload.get("backfilled_bars", 0)),
         bars=[_build_bar(b) for b in payload.get("bars", [])],
+        segments=[
+            _build_segment(s) for s in payload.get("segments", [])
+        ],
+        served_segment=(
+            _build_segment(served) if served is not None else None
+        ),
+        truncated=bool(payload.get("truncated", False)),
     )
 
 

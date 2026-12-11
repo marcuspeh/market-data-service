@@ -5,8 +5,8 @@ The parquet cache stores prices exactly as Polygon published them
 that immutable raw series plus the ticker's corporate-action records, so
 stored numbers never move and reconciliations stay deterministic.
 
-Back-adjustment anchors the series to the latest bar: every bar strictly
-*before* an action's date is scaled by that action's factor.
+Back-adjustment anchors the series to the issuer's last bar: every bar
+strictly *before* an action's date is scaled by that action's factor.
 
     split     ``split_from / split_to`` for prices, the inverse for volume
     dividend  ``1 - cash_amount / previous_close`` for prices only
@@ -17,6 +17,20 @@ split-adjusted basis. ``cash_amount`` is taken from Polygon's
 expressed in the same share basis. Each dividend is sized independently —
 no dividend is scaled by another — which keeps the adjusted series
 consistent with the true total return.
+
+Two things the caller has to get right for that to hold.
+
+**The anchor is the issuer's last bar, not the request's window.** A bar's
+adjusted price must not depend on the window it was asked for, so the
+adjustment is anchored to a fixed point of the data.
+
+**Only one issuer's records may touch that issuer's bars.** A ticker
+symbol gets reused, and the upstream keeps each issuer's history under
+the symbol it traded with, so the corporate-action records for a symbol
+can cover two companies. ``era_end`` scopes the records to the issuer the
+bars belong to; :func:`_cash_scale` converts the stored cash into that
+issuer's basis so a dividend is sized against a price held in the same
+share basis.
 """
 from __future__ import annotations
 
@@ -119,12 +133,27 @@ def dividend_action(payload: dict[str, Any]) -> dict[str, Any] | None:
 def apply_adjustments(
     rows: list[dict[str, Any]],
     actions: list[dict[str, Any]],
+    era_end: date | None = None,
 ) -> list[dict[str, Any]]:
     """Return ``rows`` split/dividend back-adjusted, sorted by date.
 
     ``rows`` are cache/Longbridge shaped (``date``, ``open``/``high``/
     ``low``/``close``, ``volume``, optional ``vwap``). Input rows are not
     mutated.
+
+    ``actions`` are the ticker's split and dividend records over the whole
+    history the service knows about — which can span two issuers, because
+    a ticker symbol gets reused. ``era_end`` is the last date of the
+    issuer these rows belong to; only the records inside that issuer's own
+    history are applied to them, so a split recorded for the issuer that
+    later took the symbol over cannot rebase the earlier issuer's prices.
+
+    A dividend's cash is stored in *today's* share basis (it is Polygon's
+    ``split_adjusted_cash_amount``), while the prices are rebased into the
+    era's own basis. The cash is therefore brought back into the era's
+    basis before it is sized against the prior close: a dividend that
+    follows a split would otherwise be sized against a price expressed in
+    a different share basis, and the error compounds down the series.
     """
     if not rows or not actions:
         return rows
@@ -132,9 +161,13 @@ def apply_adjustments(
     rows = sorted(rows, key=lambda r: r["date"])
     bar_dates = [r["date"] for r in rows]
 
+    era_actions = [
+        a for a in actions if era_end is None or a["date"] <= era_end
+    ]
+
     split_multipliers = _multipliers(
         (a["date"], a["split_from"] / a["split_to"])
-        for a in actions
+        for a in era_actions
         if a["kind"] == SPLIT
     )
     split_factors = [_factor_at(split_multipliers, d) for d in bar_dates]
@@ -145,7 +178,12 @@ def apply_adjustments(
         float(row["close"]) * factor for row, factor in zip(rows, split_factors)
     ]
     dividend_multipliers = _multipliers(
-        _dividend_drops(bar_dates, split_adjusted_closes, actions)
+        _dividend_drops(
+            bar_dates,
+            split_adjusted_closes,
+            era_actions,
+            _cash_scale(actions, era_end),
+        )
     )
 
     out: list[dict[str, Any]] = []
@@ -167,6 +205,7 @@ def _dividend_drops(
     bar_dates: list[date],
     split_adjusted_closes: list[float],
     actions: list[dict[str, Any]],
+    cash_scale: float = 1.0,
 ) -> list[tuple[date, float]]:
     """``(ex_date, price_multiplier)`` for each usable cash dividend.
 
@@ -175,6 +214,9 @@ def _dividend_drops(
     of every dividend that post-dates this one, which double-counted those
     later dividends and left the adjusted series slightly inconsistent with
     the true total return.
+
+    ``cash_scale`` brings the stored cash into the basis the closes are
+    expressed in — see :func:`_cash_scale`.
     """
     dividends = sorted(
         (a for a in actions if a["kind"] == DIVIDEND), key=lambda a: a["date"]
@@ -190,7 +232,8 @@ def _dividend_drops(
         previous_close = split_adjusted_closes[index]
         if previous_close <= 0:
             continue
-        multiplier = 1.0 - float(dividend["cash_amount"]) / previous_close
+        cash = float(dividend["cash_amount"]) * cash_scale
+        multiplier = 1.0 - cash / previous_close
         if multiplier <= 0:
             log.warn(
                 "Ignoring dividend of %s on %s: it exceeds the previous close",
@@ -199,6 +242,33 @@ def _dividend_drops(
             continue
         drops.append((dividend["date"], multiplier))
     return drops
+
+
+def _cash_scale(
+    actions: list[dict[str, Any]],
+    era_end: date | None,
+) -> float:
+    """The factor that brings a stored cash amount into the era's basis.
+
+    The stored cash is Polygon's ``split_adjusted_cash_amount``: the cash
+    expressed in today's share basis, i.e. after every split recorded
+    since the ex-date. The prices are rebased into the era's own basis
+    instead, which differs from today's by the splits recorded *after* the
+    era ended — records that belong to the issuer which later took the
+    symbol over, and that mean nothing to this era's prices.
+
+    Without the conversion, a dividend is sized against a price held in a
+    different share basis: the drop it removes is wrong by the split ratio,
+    and the error compounds over every dividend before it.
+    """
+    if era_end is None:
+        return 1.0
+
+    cross = 1.0
+    for action in actions:
+        if action["kind"] == SPLIT and action["date"] > era_end:
+            cross *= action["split_from"] / action["split_to"]
+    return 1.0 / cross
 
 
 def _multipliers(

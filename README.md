@@ -251,9 +251,14 @@ curl 'http://localhost:3556/market-data/AAPL?from=2026-07-01&to=2026-08-01'
   limit hit, network error). Historical bars from the cache are
   unaffected; you'll get them but the response for today's bar will
   be missing.
-- `backfilled_bars` reports how many new bars were persisted to the
-  cache during this request. Subsequent requests for the same range
-  will not trigger backfill.
+- `backfilled_bars` reports how many **new** bars were persisted to the
+  cache during this request — bars that were not already cached, not
+  bars that were fetched. A request that finds the cache warm reports
+  `0`.
+- `segments` lists the issuers' runs of bars the requested window
+  reaches into, `served_segment` is the one the bars belong to, and
+  `truncated` is `true` when the window reaches into more than one
+  segment. See [Symbol eras](#symbol-eras).
 - "Today" is the **America/New_York** calendar date. At 00:00 UTC the
   US market is only 8 PM old, so the service still treats the prior
   US session as "today".
@@ -388,9 +393,52 @@ on each request:
   split-adjusted basis. Each dividend is sized independently, so the
   adjusted series stays consistent with the true total return.
 
-The series is anchored at the last bar of the requested window, so an
-action dated after `to` does not rescale the response and the same raw
-bars plus action records always produce the same numbers.
+The series is anchored at the **_issuer's last bar_**, not at the end of the
+requested window, so a bar's price is a function of the data and not of the
+request that asked for it: a consumer that reads a symbol in several
+windows gets the same price for the same date in every one of them, and
+can stitch the windows back together.
+
+### Symbol eras
+
+A ticker symbol gets reused: the upstream keeps each issuer's history
+under the symbol it traded with, so one symbol can cover two companies —
+`MON` was Monsanto, then a different issuer. The cache therefore holds
+**segments**, one issuer's run of bars, separated by symbol-era
+boundaries.
+
+Only the records of the issuer being served are applied to its bars. A
+split recorded for the issuer that later took the symbol over means
+nothing to the earlier issuer's prices, and a dividend's cash is brought
+back into the served issuer's share basis before it is sized against the
+prior close — the stored cash is Polygon's `split_adjusted_cash_amount`,
+which is expressed in _today's_ basis.
+
+A request that reaches into more than one segment is served the segment
+that holds its end date, and the response says so:
+
+```json
+"segments": [{"start": "2021-03-16T00:00:00Z", "end": "2022-12-23T00:00:00Z", "bars": 172}],
+"served_segment": {"start": "2021-03-16T00:00:00Z", "end": "2022-12-23T00:00:00Z", "bars": 172},
+"truncated": true
+```
+
+`truncated` is `true` when the requested window reaches into more than one
+segment, so the bars of the other segments are withheld: they are a
+different security, and serving them together would make the seam look
+like a market move that never happened.
+
+A gap inside the cached history — two disjoint spans rather than one
+continuous range — is checked with the upstream, which is asked for the
+span covering every gap it has not been asked about yet. Whatever comes
+back is written, so a gap the upstream has data for is repaired.
+
+A gap the upstream has *no* data for is a symbol-era boundary, but only
+when it is long (30 sessions or more). A symbol changes hands only after
+the symbol has been unused for a while, which is what a long gap means.
+An illiquid issuer misses sessions all the time, and those short gaps are
+the same issuer, still trading thinly — they stay inside one segment.
+Boundaries are confirmed once per ticker per 5 minutes.
 
 A weekly in-process job
 ([`reconcile_scheduler.py`](app/services/reconcile_scheduler.py)) runs
@@ -401,9 +449,7 @@ the newest cached bar. `backfill_yesterday` also refreshes the trailing
 
 Corporate actions are re-synced on every read (throttled to once per
 ticker per 5 minutes), so a newly declared split or dividend is picked up
-without waiting for the weekly job. A gap inside the cached history — two
-disjoint spans rather than one continuous range — is refetched from Polygon
-instead of being served as an empty stretch of the response.
+without waiting for the weekly job.
 
 `data/market/.price_basis` records the basis version; the first start
 after an upgrade from split-adjusted storage wipes the old cache once.

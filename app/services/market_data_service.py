@@ -10,16 +10,32 @@ corporate-action sync instead of a price rewrite.
 Today's bar comes from Longbridge, is adjusted through the same read
 path, and is never persisted — Polygon owns settled history.
 
+Symbol eras
+------------
+A ticker symbol gets reused: the upstream keeps each issuer's history
+under the symbol it traded with, so one symbol can cover two companies
+(``MON`` was Monsanto, then a different issuer). The cache therefore
+holds *segments* — one issuer's run of bars — separated by symbol-era
+boundaries, and a request is served from a single segment.
+
+Mixing two issuers into one series is not a price-basis problem an
+adjustment can reconcile: they are different securities. A consumer
+walking the series would read the seam as a 70-92% market move that never
+happened, and mark its portfolio against it.
+
 Adjustment basis
 ----------------
-The returned series is anchored at the last bar of the requested window:
-an action dated after ``to`` does not rescale the response. Within the
-window itself the series is deterministic — the same raw bars and the
-same action records always produce the same numbers.
+The returned series is anchored at the served segment's last bar, so a
+bar's price depends on the data and not on the window it was asked for.
+An action recorded for a different issuer never touches these bars, and a
+dividend's cash is converted into the issuer's own share basis before it
+is sized against the prior close.
 """
 import asyncio
 import time
+from dataclasses import dataclass
 from datetime import date, timedelta
+from itertools import pairwise
 from typing import Any
 
 from app.clients.longbridge import LongbridgeClient, LongbridgeError
@@ -50,6 +66,34 @@ ACTION_REFRESH_DAYS = 30
 #: of upstream calls.
 ACTION_SYNC_TTL_SECONDS = 300.0
 
+#: How long an upstream-confirmed hole counts as fresh. The answer — "the
+#: upstream has no bars for this span" — does not change from one request
+#: to the next, but it does cost an upstream call.
+BOUNDARY_TTL_SECONDS = 300.0
+
+#: How many sessions a hole has to span to be a symbol-era boundary.
+#:
+#: An illiquid issuer misses sessions all the time, and those gaps are
+#: not seams between two securities — they are the same issuer, still
+#: trading thinly. A symbol changes hands only after the symbol has been
+#: unused for a while, which is what a long gap means: the upstream has
+#: no bars for the whole stretch because nobody traded the symbol.
+ERA_GAP_MIN_SESSIONS = 30
+
+
+@dataclass(frozen=True)
+class Segment:
+    """One issuer's run of cached bars.
+
+    A symbol's cache can hold several issuers' histories, because ticker
+    symbols get reused. A segment is one issuer's run — the bars between
+    two symbol-era boundaries.
+    """
+
+    start: date
+    end: date
+    bars: int
+
 
 class MarketDataService:
     def __init__(
@@ -76,6 +120,9 @@ class MarketDataService:
         self._action_synced_at: dict[str, float] = {}
         #: The window each ticker's last action sync covered.
         self._action_synced_window: dict[str, tuple[date, date]] = {}
+        #: Per ticker, the monotonic timestamp of the last upstream check
+        #: and the holes the upstream had no data for.
+        self._empty_holes: dict[str, tuple[float, frozenset]] = {}
 
     async def aclose(self) -> None:
         """Release the upstream connections this service holds."""
@@ -98,12 +145,11 @@ class MarketDataService:
         # The live trading day is the Nasdaq calendar day, not UTC.
         today = Settings.now_ny_date()
         historical_end = min(end, today - timedelta(days=1))
-        # Actions dated after ``end`` are irrelevant: the series is
-        # anchored at the window's last bar.
-        action_end = min(end, today)
 
         rows: list[dict[str, Any]] = []
         backfilled_bars = 0
+        segments: list[Segment] = []
+        served: Segment | None = None
 
         if start <= historical_end:
             cache_start = start - LOOKBACK
@@ -114,32 +160,46 @@ class MarketDataService:
                 historical_end,
                 before=today,
             )
-            extent = window.extent
-            backfill = self._backfill_window(cache_start, historical_end, extent)
 
-            # A hole inside the cached extent needs the whole range
-            # refetched — extending the edges alone would leave it in
-            # place. This is checked *before* the edge logic, because the
-            # edge logic always returns a window whenever the request
-            # reaches past either end of the cache.
-            if self._has_interior_gap(window.dates, cache_start, historical_end):
-                backfill = (cache_start, historical_end)
+            # A hole inside the cached extent is either missing data or the
+            # seam between two issuers' histories. The upstream knows
+            # which: the holes it still has are missing data — and the same
+            # fetch repairs them.
+            gaps = self._gaps(window.dates)
+            repaired = await self._confirm_holes(ticker, gaps, today)
+            backfilled_bars += repaired
 
+            # Extend the uncovered edges of the request.
+            backfill = self._backfill_window(
+                cache_start, historical_end, window.extent
+            )
             if backfill is not None:
-                backfilled_bars = await self._backfill_bars(
+                backfilled_bars += await self._backfill_bars(
                     ticker, backfill[0], backfill[1], today
                 )
-                if backfilled_bars:
-                    # The backfill wrote bars the response has to carry,
-                    # and the read above predates them — so the window is
-                    # read again once the cache has moved on.
-                    window = await asyncio.to_thread(
-                        self._store.read_window,
-                        ticker,
-                        cache_start,
-                        historical_end,
-                        before=today,
-                    )
+
+            if repaired or backfill is not None:
+                # The writes above moved the cache on, and the window was
+                # read before them — so it is read again once they land.
+                window = await asyncio.to_thread(
+                    self._store.read_window,
+                    ticker,
+                    cache_start,
+                    historical_end,
+                    before=today,
+                )
+                gaps = self._gaps(window.dates)
+
+            # Whatever is still missing is a hole the upstream has no data
+            # for. The ones spanning enough sessions are symbol-era
+            # boundaries; the shorter ones are an illiquid issuer's gaps.
+            empty = {(first, last) for _, first, last, _ in gaps}
+            self._empty_holes[ticker] = (time.monotonic(), frozenset(empty))
+            boundaries = {
+                (first, last)
+                for _, first, last, sessions in gaps
+                if sessions >= ERA_GAP_MIN_SESSIONS
+            }
 
             # Corporate actions are refreshed independently of the bar
             # backfill: a split or dividend can be declared at any time, so
@@ -150,20 +210,51 @@ class MarketDataService:
             # so they are served with the actions already on disk rather
             # than failing the read because the actions endpoint is down.
             try:
-                await self._sync_actions(ticker, cache_start, action_end)
+                await self._sync_actions(ticker, cache_start, min(end, today))
             except PolygonError as e:
                 log.error(
                     "Corporate action refresh failed for %s: %s", ticker, e
                 )
 
+            segments = self._segments(window.dates, gaps, boundaries)
+            served = self._resolve_segment(segments, start, end)
+
+            # The adjustment is a property of the issuer's history, not of
+            # the request: a dividend is sized against the close that
+            # preceded it, which may sit outside the requested window. So
+            # the era's own bars are read when the request does not already
+            # cover them.
+            segment_rows = window.rows
+            if served is not None and (
+                served.start < cache_start or served.end > historical_end
+            ):
+                era_window = await asyncio.to_thread(
+                    self._store.read_window,
+                    ticker,
+                    served.start,
+                    served.end,
+                    before=today,
+                )
+                segment_rows = era_window.rows
+
             rows.extend(
                 {**row, "source": "cache"}
-                for row in window.rows
+                for row in segment_rows
                 if row["date"] < today
+                and served is not None
+                and served.start <= row["date"] <= served.end
             )
 
-        if start <= today <= end:
-            log.info("Fetching today's daily bar for %s from Longbridge", ticker)
+        # The live bar belongs to the symbol's *current* issuer — the last
+        # segment. Serving it next to an earlier issuer's bars would splice
+        # two securities together again.
+        live_is_current = not segments or (
+            served is not None and served is segments[-1]
+        )
+        if start <= today <= end and live_is_current:
+            log.info(
+                "Fetching today's daily bar for %s from Longbridge", ticker
+            )
             try:
                 today_bar = await self._longbridge.fetch_today_bar(ticker)
             except LongbridgeError as e:
@@ -192,21 +283,58 @@ class MarketDataService:
             else:
                 log.info("Longbridge returned no bar for %s today", ticker)
 
+        if served is not None:
+            # The records that apply to these bars are the ones inside
+            # this issuer's own history — and the cash of a dividend is
+            # stored in today's share basis, so it is brought back into
+            # this issuer's basis before it is sized (see
+            # ``adjustments._cash_scale``).
+            action_start = served.start - LOOKBACK
+            action_end = today
+            # The active issuer — the last segment — is still trading, so
+            # its era runs up to today even though the cache only holds
+            # bars up to the last completed session. A split or dividend
+            # dated today belongs to it and adjusts the bars before it.
+            # Only an era that has been taken over is bounded by its own
+            # last bar.
+            era_end = today if served is segments[-1] else served.end
+        else:
+            action_start = start - LOOKBACK
+            action_end = min(end, today)
+            era_end = None
+
         actions = await asyncio.to_thread(
-            self._actions.read, ticker, start - LOOKBACK, action_end
+            self._actions.read, ticker, action_start, action_end
         )
-        adjusted = apply_adjustments(rows, actions)
+        adjusted = apply_adjustments(rows, actions, era_end=era_end)
         # ``rows`` may include the pre-window lookback used to size a
         # dividend that opens the window; only the window is returned.
         bars = [row for row in adjusted if start <= row["date"] <= end]
         bars.sort(key=lambda b: b["timestamp"])
 
+        reaching = [
+            s for s in segments if s.start <= end and s.end >= start
+        ]
         return {
             "ticker": ticker,
             "from": start,
             "to": end,
             "backfilled_bars": backfilled_bars,
             "bars": bars,
+            "segments": [
+                {"start": s.start, "end": s.end, "bars": s.bars}
+                for s in reaching
+            ],
+            "served_segment": (
+                {
+                    "start": served.start,
+                    "end": served.end,
+                    "bars": served.bars,
+                }
+                if served is not None
+                else None
+            ),
+            "truncated": len(reaching) > 1,
         }
 
     async def get_bars_batch(
@@ -384,7 +512,11 @@ class MarketDataService:
     async def _backfill_bars(
         self, ticker: str, start: date, end: date, today: date
     ) -> int:
-        """Fetch raw bars from Polygon and persist the settled ones."""
+        """Fetch raw bars from Polygon and persist the settled ones.
+
+        Returns the number of bar dates that were not already cached —
+        the count of *new* history, not the count of rows fetched.
+        """
         log.info("Backfilling %s from Polygon (%s..%s)", ticker, start, end)
         try:
             polygon_bars = await self._polygon.fetch_daily_bars(
@@ -397,9 +529,11 @@ class MarketDataService:
         # Polygon can return today's intraday bar; only settled days are
         # persisted (today's bar is served live from Longbridge).
         persistable = [b for b in polygon_bars if self._bar_date_ny(b) < today]
-        if persistable:
-            await asyncio.to_thread(self._store.write_bars, ticker, persistable)
-        return len(persistable)
+        if not persistable:
+            return 0
+        return await asyncio.to_thread(
+            self._store.write_bars, ticker, persistable
+        )
 
     async def _fetch_actions(
         self, ticker: str, start: date, end: date
@@ -470,6 +604,132 @@ class MarketDataService:
         if last < end:
             return (max(start, last + timedelta(days=1)), end)
         return None
+
+    def _gaps(self, dates: list[date]) -> list[tuple[int, date, date, int]]:
+        """Every hole between consecutive cached bars.
+
+        Returns ``(index, first_missing, last_missing, sessions)`` tuples,
+        where ``index`` is the position in ``dates`` the hole follows and
+        ``sessions`` is how many exchange sessions it spans. A weekend or
+        a holiday is not a hole: the calendar lists only the sessions the
+        exchange actually held.
+        """
+        if len(dates) < 2:
+            return []
+
+        sessions = self._calendar.sessions_in_range(dates[0], dates[-1])
+        gaps: list[tuple[int, date, date, int]] = []
+        cursor = 0
+        for index, (first, second) in enumerate(pairwise(dates)):
+            while cursor < len(sessions) and sessions[cursor] <= first:
+                cursor += 1
+            start = cursor
+            while cursor < len(sessions) and sessions[cursor] < second:
+                cursor += 1
+            if cursor > start:
+                gaps.append(
+                    (index, sessions[start], sessions[cursor - 1], cursor - start)
+                )
+        return gaps
+
+    async def _confirm_holes(
+        self,
+        ticker: str,
+        gaps: list[tuple[int, date, date, int]],
+        today: date,
+    ) -> int:
+        """Fetch what the upstream has for the holes, and write it.
+
+        The upstream is asked once for the span that covers every hole it
+        has not been asked about yet. Whatever comes back is written; the
+        holes that stay empty are the ones the upstream has no data for.
+
+        Returns the number of new bars written.
+        """
+        holes = {(first, last) for _, first, last, _ in gaps}
+        if not holes:
+            return 0
+
+        now = time.monotonic()
+        cached = self._empty_holes.get(ticker)
+        known = (
+            set(cached[1]) & holes
+            if cached is not None
+            and now - cached[0] < BOUNDARY_TTL_SECONDS
+            else set()
+        )
+        unknown = holes - known
+        if not unknown:
+            return 0
+
+        first = min(h[0] for h in unknown)
+        last = max(h[1] for h in unknown)
+        log.info(
+            "Checking %s for bars between %s and %s", ticker, first, last
+        )
+        try:
+            bars = await self._polygon.fetch_daily_bars(ticker, first, last)
+        except PolygonError as e:
+            # The upstream could not be asked, so the hole is unknown. It
+            # is left alone: serving across a seam that may be one is the
+            # worse mistake, and the response says so through ``truncated``.
+            log.warn(
+                "Could not check whether %s has bars between %s and %s: %s",
+                ticker, first, last, e,
+            )
+            return 0
+
+        persistable = [b for b in bars if self._bar_date_ny(b) < today]
+        if not persistable:
+            return 0
+        return await asyncio.to_thread(
+            self._store.write_bars, ticker, persistable
+        )
+
+    @staticmethod
+    def _segments(
+        dates: list[date],
+        gaps: list[tuple[int, date, date]],
+        boundaries: set[tuple[date, date]],
+    ) -> list[Segment]:
+        """Split the cached dates into one run per issuer."""
+        if not dates:
+            return []
+
+        splits = {
+            index
+            for index, first, last, _ in gaps
+            if (first, last) in boundaries
+        }
+        segments: list[Segment] = []
+        start = 0
+        for index in range(len(dates) - 1):
+            if index in splits:
+                segments.append(
+                    Segment(dates[start], dates[index], index - start + 1)
+                )
+                start = index + 1
+        segments.append(Segment(dates[start], dates[-1], len(dates) - start))
+        return segments
+
+    @staticmethod
+    def _resolve_segment(
+        segments: list[Segment], start: date, end: date
+    ) -> Segment | None:
+        """The segment a request resolves to.
+
+        A request that spans several issuers is served the one holding its
+        end date — the symbol's most recent issuer as of the window's end.
+        When the end date falls in a hole, the latest segment the request
+        reaches into is served.
+        """
+        for segment in segments:
+            if segment.start <= end <= segment.end:
+                return segment
+        reaching = [
+            s for s in segments if s.start <= end and s.end >= start
+        ]
+        return reaching[-1] if reaching else None
 
     def _has_interior_gap(
         self, dates: list[date], start: date, end: date

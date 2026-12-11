@@ -90,12 +90,54 @@ class BarOut(BaseModel):
         )
 
 
+class SegmentOut(BaseModel):
+    """One issuer's run of bars inside a symbol's cached history.
+
+    A ticker symbol gets reused, so a symbol's history can cover two
+    companies. Each segment is one issuer's run, separated from the
+    next by a symbol-era boundary.
+    """
+
+    start: str
+    end: str
+    bars: int
+
+    @classmethod
+    def from_segment(cls, segment: dict) -> SegmentOut:
+        return cls(
+            start=_date_to_rfc3339(segment["start"]),
+            end=_date_to_rfc3339(segment["end"]),
+            bars=int(segment["bars"]),
+        )
+
+
 class BarsResponseOut(BaseModel):
     ticker: str
     from_: str = Field(alias="from")
     to: str
     backfilled_bars: int
     bars: list[BarOut]
+    segments: list[SegmentOut] = Field(
+        default_factory=list,
+        description=(
+            "The issuers' runs of bars the requested window reaches into. "
+            "A symbol whose history covers two companies has more than one."
+        ),
+    )
+    served_segment: SegmentOut | None = Field(
+        default=None,
+        description=(
+            "The segment the bars belong to. The bars of the other "
+            "segments are not served — they are a different security."
+        ),
+    )
+    truncated: bool = Field(
+        default=False,
+        description=(
+            "True when the requested window reaches into more than one "
+            "segment, so the bars of the other segments are withheld."
+        ),
+    )
 
     model_config = {"populate_by_name": True}
 
@@ -107,12 +149,20 @@ def build_bars_response(payload: dict) -> BarsResponseOut:
     produced by :class:`MarketDataService`; we re-emit them as RFC3339
     strings for the same reason as ``BarOut.timestamp``.
     """
+    served = payload.get("served_segment")
     return BarsResponseOut(
         ticker=payload["ticker"],
         **{"from": _date_to_rfc3339(payload["from"])},
         to=_date_to_rfc3339(payload["to"]),
         backfilled_bars=int(payload.get("backfilled_bars", 0)),
         bars=[BarOut.from_row(b) for b in payload.get("bars", [])],
+        segments=[
+            SegmentOut.from_segment(s) for s in payload.get("segments", [])
+        ],
+        served_segment=(
+            SegmentOut.from_segment(served) if served is not None else None
+        ),
+        truncated=bool(payload.get("truncated", False)),
     )
 
 

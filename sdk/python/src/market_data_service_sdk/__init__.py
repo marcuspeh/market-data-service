@@ -13,6 +13,7 @@ from .models import (
     BatchBarsResponse,
     ConstituentsResponse,
     MarketCalendarResponse,
+    Segment,
     SymbolError,
 )
 
@@ -25,6 +26,7 @@ __all__ = [
     "MarketCalendarResponse",
     "MarketDataClient",
     "MarketDataServiceError",
+    "Segment",
     "SyncMarketDataClient",
     "SymbolError",
     "UnsupportedSymbolError",

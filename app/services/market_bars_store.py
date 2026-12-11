@@ -326,7 +326,7 @@ class MarketBarsStore:
         self,
         ticker: str,
         bars: list[dict[str, Any]],
-    ) -> None:
+    ) -> int:
         """Replace/append the given bars into per-year parquet files.
 
         ``bars`` may span multiple years; we partition by year and merge
@@ -334,24 +334,31 @@ class MarketBarsStore:
         dates). The caller is responsible for ensuring only the right
         bars reach this method (e.g. no intraday bars from a live
         source).
+
+        Returns the number of bar dates that were not already cached —
+        the count of *new* history, not the count of rows written. A
+        refetch of the same range therefore reports zero.
         """
         if not bars:
-            return
+            return 0
 
         rows = [_bar_to_row(b, ticker) for b in bars]
         df = pd.DataFrame(rows)
 
+        added = 0
         for year, year_df in df.groupby(DATE_COL + "_year", sort=True):
             year_df = year_df.drop(columns=[DATE_COL + "_year"])
-            self._write_year(ticker, int(year), year_df)
+            added += self._write_year(ticker, int(year), year_df)
 
         log.info(
             "Wrote %d bars for %s into %d yearly file(s)",
             len(bars), ticker, df[DATE_COL + "_year"].nunique(),
         )
+        return added
 
-    def _write_year(self, ticker: str, year: int, new_df: pd.DataFrame) -> None:
+    def _write_year(self, ticker: str, year: int, new_df: pd.DataFrame) -> int:
         path = self.path_for(ticker, year)
+        added = 0
 
         # Merging into the year's file reads it and writes it back, so
         # the file's lock has to be held across both: two writers at once
@@ -360,11 +367,14 @@ class MarketBarsStore:
         with file_lock(path):
             if path.exists():
                 existing = pd.read_parquet(path)
+                known = set(existing[DATE_COL].tolist())
+                added = len({d for d in new_df[DATE_COL].tolist()} - known)
                 existing = existing[
                     ~existing[DATE_COL].isin(new_df[DATE_COL].tolist())
                 ]
                 combined = pd.concat([existing, new_df], ignore_index=True)
             else:
+                added = len(new_df)
                 combined = new_df
 
             combined = combined.sort_values(DATE_COL).reset_index(drop=True)
@@ -375,6 +385,8 @@ class MarketBarsStore:
 
             path.parent.mkdir(parents=True, exist_ok=True)
             write_parquet_atomic(combined, path)
+
+        return added
 
 
 def _bar_to_row(bar: dict[str, Any], ticker: str) -> dict[str, Any]:

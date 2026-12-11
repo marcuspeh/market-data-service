@@ -425,8 +425,14 @@ class TestInteriorGaps:
 
         result = await service.get_bars("AAPL", start, end)
 
-        service._polygon.fetch_daily_bars.assert_called_once()
         assert result["backfilled_bars"] > 0
+        # Each hole is repaired with a fetch of that hole's own span, not
+        # with a refetch of the whole range.
+        for call in service._polygon.fetch_daily_bars.call_args_list:
+            fetched_start, fetched_end = call.args[1:]
+            assert not (
+                fetched_start <= cache_start and fetched_end >= end
+            ), "a hole must be repaired with a narrow fetch"
         # The hole is filled: bars now span the whole requested window.
         dates = [b["date"] for b in result["bars"]]
         assert len(dates) == (end - start).days + 1
@@ -479,9 +485,9 @@ class TestInteriorGaps:
     ):
         """The gap check must not be skipped by the edge-extension logic.
 
-        When the request reaches past either end of the cache, the
-        backfill window is never ``None`` — so the hole would survive
-        the refetch of the uncovered edges.
+        When the request reaches past either end of the cache, the edge
+        logic has a window to fetch — but the hole between the two spans
+        still has to be looked at on its own.
         """
         end = today - timedelta(days=1)
         start = end - timedelta(days=40)
@@ -495,16 +501,24 @@ class TestInteriorGaps:
 
         await service.get_bars("AAPL", start, end)
 
-        service._polygon.fetch_daily_bars.assert_called_once()
-        # The whole covered range is refetched, not just the edges.
-        fetched_start, fetched_end = service._polygon.fetch_daily_bars.call_args[0][1:]
-        assert fetched_start <= start - LOOKBACK
-        assert fetched_end >= end
+        fetched = [
+            call.args[1:] for call in service._polygon.fetch_daily_bars.call_args_list
+        ]
+        assert any(
+            first <= start + timedelta(days=4) and last >= end - timedelta(days=4)
+            for first, last in fetched
+        ), "the hole between the two spans was never fetched"
 
-    async def test_hole_outside_the_requested_window_is_left_alone(
+    async def test_a_hole_outside_the_requested_window_is_never_whole_range_refetched(
         self, service: MarketDataService, store: MarketBarsStore, today: date
     ):
-        """A hole the request doesn't reach into doesn't trigger a refetch."""
+        """A hole the request doesn't reach into is still checked.
+
+        The era structure has to be known whatever the request covers —
+        it is what anchors the adjustment — so the hole is confirmed with
+        the upstream. It is confirmed with a narrow fetch, never with a
+        refetch of the whole range.
+        """
         end = today - timedelta(days=1)
         start = end - timedelta(days=40)
 
@@ -516,7 +530,11 @@ class TestInteriorGaps:
         # Request only the first span — the hole is out of range.
         await service.get_bars("AAPL", start, start + timedelta(days=3))
 
-        assert service._polygon.fetch_daily_bars.call_count <= 1
+        for call in service._polygon.fetch_daily_bars.call_args_list:
+            fetched_start, fetched_end = call.args[1:]
+            assert not (
+                fetched_start <= start - LOOKBACK and fetched_end >= end
+            ), "a hole must never trigger a whole-range refetch"
 
 
 class TestToday:
@@ -938,3 +956,256 @@ class TestShutdown:
         await service.aclose()
 
         service._polygon.aclose.assert_awaited_once()
+
+
+class TestSymbolEras:
+    """A symbol's history can cover two issuers; one is served at a time.
+
+    A ticker symbol gets reused: the upstream keeps each issuer's history
+    under the symbol it traded with. Serving both issuers' bars as one
+    series makes the seam look like a market move that never happened.
+    """
+
+    async def test_a_boundary_splits_the_series_and_one_era_is_served(
+        self, service: MarketDataService, store: MarketBarsStore, today: date
+    ):
+        """Upstream has no bars for the hole: the symbol changed hands."""
+        end = today - timedelta(days=1)
+        start = end - timedelta(days=60)
+        sessions = service._calendar.sessions_in_range(start, end)
+        assert len(sessions) > 20
+
+        # Two spans with a long hole between them, and nothing from the
+        # upstream for the hole.
+        store.write_bars("AAPL", [_bar(d) for d in sessions[:2]])
+        store.write_bars("AAPL", [_bar(d) for d in sessions[-2:]])
+        service._polygon.fetch_daily_bars = AsyncMock(return_value=[])
+
+        result = await service.get_bars("AAPL", start, end)
+
+        assert len(result["segments"]) == 2
+        assert result["truncated"] is True
+        assert result["served_segment"]["start"] == sessions[-2]
+        # Only the later era's bars are served.
+        assert {b["date"] for b in result["bars"]} == {
+            sessions[-2],
+            sessions[-1],
+        }
+
+    async def test_a_split_recorded_for_another_era_does_not_rebase_the_earlier_era(
+        self,
+        service: MarketDataService,
+        store: MarketBarsStore,
+        actions_store: CorporateActionsStore,
+        today: date,
+    ):
+        """A split belongs to the issuer that recorded it.
+
+        The symbol was taken over on the second span's first bar and the
+        upstream records that as a split. It must not rebase the earlier
+        issuer's prices — the two are different securities.
+        """
+        end = today - timedelta(days=1)
+        start = end - timedelta(days=60)
+        sessions = service._calendar.sessions_in_range(start, end)
+
+        store.write_bars(
+            "AAPL", [_bar(d, close=100.0) for d in sessions[:3]]
+        )
+        store.write_bars(
+            "AAPL", [_bar(d, close=50.0) for d in sessions[-3:]]
+        )
+        service._polygon.fetch_daily_bars = AsyncMock(return_value=[])
+
+        # A 3-for-1 recorded on the first bar of the later era.
+        actions_store.upsert("AAPL", [_split(sessions[-3], 3.0, 1.0)])
+
+        # Ask for the earlier era: its prices are its own.
+        earlier = await service.get_bars("AAPL", start, sessions[2])
+        bars = {b["date"]: b for b in earlier["bars"]}
+
+        assert earlier["served_segment"]["end"] == sessions[2]
+        assert bars[sessions[0]]["close"] == pytest.approx(100.0)
+        assert bars[sessions[0]]["volume"] == pytest.approx(1000.0)
+
+        # And the later era's own split does not rebase its prices either:
+        # it is recorded on the era's first bar, so nothing precedes it.
+        later = await service.get_bars("AAPL", start, end)
+        later_bars = {b["date"]: b for b in later["bars"]}
+        assert later["served_segment"]["start"] == sessions[-3]
+        assert later_bars[sessions[-1]]["close"] == pytest.approx(50.0)
+
+    async def test_backfilled_bars_counts_only_new_history(
+        self, service: MarketDataService, today: date
+    ):
+        """A second identical request must not re-report the same backfill."""
+        end = today - timedelta(days=1)
+        start = end - timedelta(days=5)
+        service._polygon.fetch_daily_bars = AsyncMock(
+            return_value=[
+                _bar(start + timedelta(days=i)) for i in range(6)
+            ]
+        )
+
+        first = await service.get_bars("AAPL", start, end)
+        assert first["backfilled_bars"] == 6
+
+        second = await service.get_bars("AAPL", start, end)
+        assert second["backfilled_bars"] == 0
+
+
+class TestAdjustmentBasis:
+    """A bar's price is a function of the data, not of the request."""
+
+    async def test_a_price_does_not_depend_on_the_window_end(
+        self,
+        service: MarketDataService,
+        store: MarketBarsStore,
+        actions_store: CorporateActionsStore,
+        today: date,
+    ):
+        """The same date must return the same close whatever the window.
+
+        A consumer that reads a symbol in chunks has to be able to stitch
+        the chunks back together.
+        """
+        end = today - timedelta(days=1)
+        start = end - timedelta(days=30)
+        sessions = service._calendar.sessions_in_range(start, end)
+
+        store.write_bars(
+            "AAPL", [_bar(d, close=100.0) for d in sessions]
+        )
+        # A dividend inside the era but outside the narrow window.
+        actions_store.upsert("AAPL", [_dividend(sessions[4], 2.0)])
+
+        narrow = await service.get_bars("AAPL", start, sessions[3])
+        wide = await service.get_bars("AAPL", start, end)
+
+        narrow_closes = {b["date"]: b["close"] for b in narrow["bars"]}
+        wide_closes = {b["date"]: b["close"] for b in wide["bars"]}
+        assert narrow_closes
+        for bar_date, close in narrow_closes.items():
+            assert wide_closes[bar_date] == pytest.approx(close), (
+                f"{bar_date} changed with the window end"
+            )
+
+    async def test_a_dividend_is_sized_against_a_close_in_the_same_share_basis(
+        self,
+        service: MarketDataService,
+        store: MarketBarsStore,
+        actions_store: CorporateActionsStore,
+        today: date,
+    ):
+        """A dividend that follows a split must remove the right drop.
+
+        The stored cash is Polygon's ``split_adjusted_cash_amount``: the
+        cash expressed in today's share basis. Sizing it against a close
+        that has not been rebased for the split would remove the wrong
+        drop, and the error would compound down the series.
+        """
+        end = today - timedelta(days=1)
+        start = end - timedelta(days=30)
+        sessions = service._calendar.sessions_in_range(start, end)
+
+        # 100 before a 4-for-1 split, 25 after it.
+        split_at = sessions[10]
+        store.write_bars(
+            "AAPL",
+            [_bar(d, close=100.0) for d in sessions if d < split_at]
+            + [_bar(d, close=25.0) for d in sessions if d >= split_at],
+        )
+        # A $1.00 dividend paid before the split, stored in today's share
+        # basis: 1.00 / 4 = 0.25.
+        actions_store.upsert(
+            "AAPL",
+            [_dividend(sessions[5], 0.25), _split(split_at, 1.0, 4.0)],
+        )
+
+        # A window that ends before the split still has to price the
+        # dividend correctly: the split is not a function of the request.
+        result = await service.get_bars("AAPL", start, sessions[6])
+        bars = {b["date"]: b for b in result["bars"]}
+
+        # 100 * (1/4) * (1 - 1.00/100) = 24.75.
+        assert bars[sessions[0]]["close"] == pytest.approx(24.75)
+        # The split is the only thing that touches volume.
+        assert bars[sessions[0]]["volume"] == pytest.approx(4000.0)
+
+    async def test_a_split_dated_today_rebases_the_era_before_it(
+        self,
+        service: MarketDataService,
+        store: MarketBarsStore,
+        actions_store: CorporateActionsStore,
+        today: date,
+    ):
+        """The active issuer's era runs to today, not to its last cached bar.
+
+        The cache only holds bars up to the last completed session, so
+        the era's last bar is yesterday. A split dated today belongs to
+        that issuer and rebases the bars before it; the live bar is
+        already post-split.
+        """
+        start = today - timedelta(days=60)
+        sessions = service._calendar.sessions_in_range(start, today)
+        assert sessions
+
+        store.write_bars(
+            "AAPL",
+            [_bar(d, close=100.0) for d in sessions if d < today],
+        )
+        # A 2-for-1 dated today.
+        actions_store.upsert("AAPL", [_split(today, 1.0, 2.0)])
+        service._longbridge.fetch_today_bar = AsyncMock(
+            return_value=_bar(today, close=50.0)
+        )
+
+        result = await service.get_bars("AAPL", start, today)
+        bars = {b["date"]: b for b in result["bars"]}
+
+        for d in sessions:
+            if d < today:
+                assert bars[d]["close"] == pytest.approx(50.0)
+                assert bars[d]["volume"] == pytest.approx(2000.0)
+        # Today's bar is already post-split.
+        assert bars[today]["close"] == pytest.approx(50.0)
+
+    async def test_a_dividend_is_sized_in_the_share_basis_of_today(
+        self,
+        service: MarketDataService,
+        store: MarketBarsStore,
+        actions_store: CorporateActionsStore,
+        today: date,
+    ):
+        """A split dated today does not put the era's cash in another basis.
+
+        The cash of a dividend is stored in today's share basis. The era
+        being served is today's issuer, so its prices are rebased into
+        that same basis and the cash needs no conversion: the dividend
+        must not be sized against a pre-split close.
+        """
+        start = today - timedelta(days=60)
+        sessions = service._calendar.sessions_in_range(start, today)
+        assert sessions
+
+        store.write_bars(
+            "AAPL",
+            [_bar(d, close=100.0) for d in sessions if d < today],
+        )
+        # A $0.50 dividend paid before the split, stored in today's share
+        # basis: 0.50 / 2 = 0.25.
+        actions_store.upsert(
+            "AAPL",
+            [_dividend(sessions[5], 0.25), _split(today, 1.0, 2.0)],
+        )
+        service._longbridge.fetch_today_bar = AsyncMock(
+            return_value=_bar(today, close=50.0)
+        )
+
+        result = await service.get_bars("AAPL", start, today)
+        bars = {b["date"]: b for b in result["bars"]}
+
+        # 100 * (1/2) * (1 - 0.25/50) = 49.75.
+        assert bars[sessions[0]]["close"] == pytest.approx(49.75)
+        # The ex-date bar itself keeps its post-split price.
+        assert bars[sessions[5]]["close"] == pytest.approx(50.0)
