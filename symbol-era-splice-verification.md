@@ -1,0 +1,105 @@
+# Verification Report: `fix/symbol-era-splice`
+
+**Branch:** `fix/symbol-era-splice` (unstaged changes on top of `0025ca5` / `main`)  
+**Date:** 2026-12-12  
+
+## Changed Files Reviewed
+
+- `README.md`
+- `app/api/schemas.py`
+- `app/services/adjustments.py`
+- `app/services/market_bars_store.py`
+- `app/services/market_data_service.py`
+- `sdk/python/src/market_data_service_sdk/__init__.py`
+- `sdk/python/src/market_data_service_sdk/client.py`
+- `sdk/python/src/market_data_service_sdk/models.py`
+- `tests/app/services/test_market_data_service.py`
+- Untracked: `market-data-service-basis-break.md`
+
+---
+
+## Verification Checks Run
+
+| Check | Command | Outcome | Notes |
+|---|---|---|---|
+| Main test suite | `uv run pytest -v` | **339 passed** (14.65s) | Includes new `TestSymbolEras` and `TestAdjustmentBasis` cases using mocked upstreams (`AsyncMock`) |
+| Python SDK tests | `sdk/python/.venv/bin/pytest sdk/python/tests -v` | **16 passed** (0.05s) | Existing client tests pass; no tests exercise `segments`, `served_segment`, or `truncated` |
+| Schema & Python SDK round-trip | Inline Python checks via `.venv/bin/python` and `sdk/python/.venv/bin/python` | **Passed** | Verified `build_bars_response` serialization and `_build_bars_response` deserialization of `Segment` / `truncated` |
+| `write_bars` idempotency | Inline Python check via `.venv/bin/python` | **Passed** | Verified `write_bars` returns `1` on first write and `0` on rewrite of the same date |
+| Go SDK | `cd sdk/go && go test ./...` | Builds / no test files | Package compiles (`[no test files]`) |
+| Linter | `uv run ruff check .` | Not run (`ruff` not installed in env) | — |
+
+---
+
+## Issues Found
+
+### 1. ~~`era_end = served.end` breaks live-day splits and dividends on the current issuer~~ — **FIXED**
+
+> **Fix:** `app/services/market_data_service.py` now sets
+> `era_end = today if served is segments[-1] else served.end`. The last
+> segment is the symbol's current issuer, so its era runs up to today even
+> though the cache only holds bars up to the last completed session: an
+> action dated today is inside `era_actions` and `_cash_scale` no longer
+> treats today's split as a later issuer's. An era that has been taken
+> over is still bounded by its own last bar.
+>
+> **Tests:** `test_a_split_dated_today_rebases_the_era_before_it` and
+> `test_a_dividend_is_sized_in_the_share_basis_of_today` in
+> `tests/app/services/test_market_data_service.py` — both fail against
+> the unfixed code and pass with it.
+
+- **Files:** `app/services/market_data_service.py` (lines 286–303), `app/services/adjustments.py` (lines 164–187, 247–271)
+- **Details:** `served.end` is computed from `window.dates` read with `before=today`, so `served.end` is at most yesterday. When `start <= today <= end` and today has a live Longbridge bar *and* a split or dividend dated `today`:
+  1. `era_actions` filters `a["date"] <= era_end`, excluding today's action from adjusting historical bars relative to today's live post-split/ex-dividend bar.
+  2. `_cash_scale` treats today's split (`action["date"] > era_end`) as belonging to a later issuer and divides prior dividend cash amounts by today's split ratio.
+- **Fix direction:** When `served is segments[-1]` (the active issuer), set `era_end = today` (or `None`) instead of `served.end`.
+
+### 2. ~~Live bar is skipped when the window starts after the last cached session~~ — **FIXED**
+
+> **Fix:** `app/services/market_data_service.py` now sets
+> `live_is_current = served is None or served is segments[-1]`. When no
+> segment resolves for the request, no cached bar was added to `rows`
+> either, so the live bar stands alone and is not a splice.
+>
+> **Tests:** `test_live_bar_is_served_when_the_window_starts_after_the_cache`
+> in `tests/app/services/test_market_data_service.py` — fails against the
+> unfixed code and passes with it.
+
+- **File:** `app/services/market_data_service.py` (lines 248–254)
+- **Details:** `live_is_current = not segments or (served is not None and served is segments[-1])` evaluates to `False` when `segments` is non-empty and `served` is `None`.
+- **Example:** If the cache ends on Friday and a Monday request queries `from=Saturday` (or Sunday) `to=Monday`, `start <= historical_end` is `True`, Polygon returns no weekend bars, `_resolve_segment` returns `None`, and `live_is_current` becomes `False` — omitting Monday's Longbridge bar even though zero earlier-issuer bars were added to `rows`.
+- **Fix direction:** `live_is_current = served is None or served is segments[-1]`.
+
+### 3. ~~Transient `PolygonError` in `_confirm_holes` caches unchecked gaps as empty~~ — **FIXED**
+
+> **Fix:** `_confirm_holes` now returns `(bars_written, confirmed)`. It
+> returns `confirmed=False` only when the upstream could not be asked, and
+> `get_bars` then leaves `self._empty_holes[ticker]` untouched instead of
+> recording the unchecked gap as confirmed-empty.
+>
+> **Tests:** `test_a_failed_upstream_check_is_asked_again_on_the_next_request`
+> in `tests/app/services/test_market_data_service.py` — fails against the
+> unfixed code and passes with it.
+
+- **File:** `app/services/market_data_service.py` (lines 168–197, 664–674)
+- **Details:** When `_confirm_holes` catches `PolygonError` and returns `0`, `get_bars` still unconditionally writes all `gaps` into `self._empty_holes[ticker]`. Any missing-data gap whose upstream check failed (e.g., HTTP 429/502) is then skipped for `BOUNDARY_TTL_SECONDS` (300s).
+
+### 4. `_sync_actions` window still depends on request `end`
+- **File:** `app/services/market_data_service.py` (lines 212–217, 564–577)
+- **Details:** `_sync_actions(ticker, cache_start, min(end, today))` bounds the corporate-action sync by the request's `end` rather than `today` (or `served.start - LOOKBACK .. today`). On a warm bar cache where newer actions have not yet been synced, a narrow-`to` request and a wide-`to` request miss the `_action_synced_window` cache check and can observe different action sets on disk.
+
+### 5. Weekly `reconcile_ticker` still refetches multi-era tickers in full
+- **File:** `app/services/market_data_service.py` (lines 447–468)
+- **Details:** `reconcile_ticker` was not updated for symbol eras and still calls `_has_interior_gap(cached_dates, first, historical_end)`, refetching `first..historical_end` whenever an era boundary exists.
+
+### 6. Minor type-hint and count edge cases
+- **File:** `app/services/market_data_service.py` (line 686): `_segments` annotates `gaps` as `list[tuple[int, date, date]]`, whereas `_gaps` returns 4-tuples `list[tuple[int, date, date, int]]`.
+- **File:** `app/services/market_bars_store.py` (lines 370–378): `_write_year` counts unique dates on the `path.exists()` branch (`len({...} - known)`) but `len(new_df)` on a new file.
+
+---
+
+## Coverage & SDK Gaps
+
+- **Go SDK not updated:** `sdk/go/models.go` (lines 50–56) `BarsResponse` lacks `Segments`, `ServedSegment`, and `Truncated`. Existing Go callers still decode JSON without error, but cannot inspect `truncated` or `served_segment` via the SDK.
+- **Missing API & SDK tests for new fields:** `segments`, `served_segment`, and `truncated` are not covered in `tests/app/api/test_market_data_batch_api.py` or `sdk/python/tests/test_client.py`, and `tests/app/services/test_adjustments.py` does not directly unit-test `era_end` or `_cash_scale`.
+- **T4 from `market-data-service-basis-break.md`:** Plausibility checks (`volume`/`trade_count`) on far-side bars were not implemented; instead, symbol eras are isolated via `segments` / `served_segment` / `truncated`. The untracked `market-data-service-basis-break.md` file remains in the working tree.

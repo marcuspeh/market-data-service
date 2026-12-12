@@ -536,6 +536,45 @@ class TestInteriorGaps:
                 fetched_start <= start - LOOKBACK and fetched_end >= end
             ), "a hole must never trigger a whole-range refetch"
 
+    async def test_a_failed_upstream_check_is_asked_again_on_the_next_request(
+        self, service: MarketDataService, store: MarketBarsStore, today: date
+    ):
+        """A hole the upstream could not be asked about stays unknown.
+
+        The check failed, so the hole is *not* confirmed empty. Caching it
+        as confirmed would keep the next request from asking the upstream
+        again, and the missing bar would stay missing for the length of
+        the TTL.
+        """
+        end = today - timedelta(days=1)
+        start = end - timedelta(days=30)
+        cache_start = start - LOOKBACK
+
+        sessions = service._calendar.sessions_in_range(cache_start, end)
+        in_window = [d for d in sessions if start <= d <= end]
+        hole = in_window[len(in_window) // 2]
+
+        store.write_bars("AAPL", [_bar(d) for d in sessions if d != hole])
+
+        checks: list[tuple[date, date]] = []
+
+        def fetch(ticker: str, first: date, last: date) -> list[dict[str, Any]]:
+            if first == last == hole:
+                checks.append((first, last))
+                raise PolygonError("upstream is down")
+            return []
+
+        service._polygon.fetch_daily_bars = AsyncMock(side_effect=fetch)
+
+        await service.get_bars("AAPL", start, end)
+        assert len(checks) == 1, "the hole was never checked"
+
+        await service.get_bars("AAPL", start, end)
+        assert len(checks) == 2, (
+            "the failed check was cached as a confirmed hole, so the "
+            "upstream was not asked again"
+        )
+
 
 class TestToday:
     async def test_longbridge_called_when_end_includes_today(

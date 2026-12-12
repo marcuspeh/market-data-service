@@ -166,7 +166,9 @@ class MarketDataService:
             # which: the holes it still has are missing data — and the same
             # fetch repairs them.
             gaps = self._gaps(window.dates)
-            repaired = await self._confirm_holes(ticker, gaps, today)
+            repaired, confirmed = await self._confirm_holes(
+                ticker, gaps, today
+            )
             backfilled_bars += repaired
 
             # Extend the uncovered edges of the request.
@@ -193,8 +195,12 @@ class MarketDataService:
             # Whatever is still missing is a hole the upstream has no data
             # for. The ones spanning enough sessions are symbol-era
             # boundaries; the shorter ones are an illiquid issuer's gaps.
-            empty = {(first, last) for _, first, last, _ in gaps}
-            self._empty_holes[ticker] = (time.monotonic(), frozenset(empty))
+            if confirmed:
+                empty = {(first, last) for _, first, last, _ in gaps}
+                self._empty_holes[ticker] = (
+                    time.monotonic(),
+                    frozenset(empty),
+                )
             boundaries = {
                 (first, last)
                 for _, first, last, sessions in gaps
@@ -637,18 +643,20 @@ class MarketDataService:
         ticker: str,
         gaps: list[tuple[int, date, date, int]],
         today: date,
-    ) -> int:
+    ) -> tuple[int, bool]:
         """Fetch what the upstream has for the holes, and write it.
 
         The upstream is asked once for the span that covers every hole it
         has not been asked about yet. Whatever comes back is written; the
         holes that stay empty are the ones the upstream has no data for.
 
-        Returns the number of new bars written.
+        Returns the number of new bars written, and whether the upstream
+        confirmed the holes are empty. A check that failed confirms
+        nothing: the hole stays unknown, so the next request asks again.
         """
         holes = {(first, last) for _, first, last, _ in gaps}
         if not holes:
-            return 0
+            return 0, True
 
         now = time.monotonic()
         cached = self._empty_holes.get(ticker)
@@ -660,7 +668,8 @@ class MarketDataService:
         )
         unknown = holes - known
         if not unknown:
-            return 0
+            # Every hole was confirmed empty by an earlier request.
+            return 0, True
 
         first = min(h[0] for h in unknown)
         last = max(h[1] for h in unknown)
@@ -677,14 +686,16 @@ class MarketDataService:
                 "Could not check whether %s has bars between %s and %s: %s",
                 ticker, first, last, e,
             )
-            return 0
+            return 0, False
 
         persistable = [b for b in bars if self._bar_date_ny(b) < today]
         if not persistable:
-            return 0
-        return await asyncio.to_thread(
+            # The upstream has no bars for these holes: they are empty.
+            return 0, True
+        written = await asyncio.to_thread(
             self._store.write_bars, ticker, persistable
         )
+        return written, True
 
     @staticmethod
     def _segments(
