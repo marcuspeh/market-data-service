@@ -210,6 +210,74 @@ class TestReconcileTicker:
         assert result["bars_written"] == 0
         assert len(store.read_range("AAPL", last, last)) == 1
 
+    async def test_a_symbol_era_boundary_is_not_refetched(
+        self,
+        service: MarketDataService,
+        store: MarketBarsStore,
+        today: date,
+    ):
+        """A seam between two issuers is not missing data.
+
+        The upstream publishes no bars for the stretch where the symbol
+        changed hands, so refetching the covered window every week would
+        only repeat a fetch that comes back empty.
+        """
+        end = today - timedelta(days=1)
+        start = end - timedelta(days=120)
+        sessions = service._calendar.sessions_in_range(start, end)
+
+        # Two eras: a long hole between two spans, and the extent
+        # reaching the end of the window.
+        store.write_bars(
+            "AAPL", [_cached_bar(d, 100.0) for d in sessions[:2]]
+        )
+        store.write_bars(
+            "AAPL",
+            [
+                _cached_bar(d, 100.0)
+                for d in sorted({*sessions[-4:], end})
+            ],
+        )
+        service._polygon.fetch_daily_bars = AsyncMock(return_value=[])
+
+        result = await service.reconcile_ticker("AAPL")
+
+        assert result["status"] == "synced"
+        assert result["bars_written"] == 0
+        service._polygon.fetch_daily_bars.assert_not_called()
+
+    async def test_a_missing_session_is_repaired_with_a_narrow_fetch(
+        self,
+        service: MarketDataService,
+        store: MarketBarsStore,
+        today: date,
+    ):
+        """A hole the upstream can fill is repaired, hole span only."""
+        end = today - timedelta(days=1)
+        start = end - timedelta(days=30)
+        sessions = service._calendar.sessions_in_range(start, end)
+        hole = sessions[len(sessions) // 2]
+
+        store.write_bars(
+            "AAPL",
+            [
+                _cached_bar(d, 100.0)
+                for d in sorted({*sessions, end})
+                if d != hole
+            ],
+        )
+        service._polygon.fetch_daily_bars = AsyncMock(
+            return_value=[_cached_bar(hole, 100.0)]
+        )
+
+        result = await service.reconcile_ticker("AAPL")
+
+        assert result["status"] == "synced"
+        assert result["bars_written"] == 1
+        args = service._polygon.fetch_daily_bars.call_args.args
+        assert args == ("AAPL", hole, hole)
+        assert len(store.read_range("AAPL", hole, hole)) == 1
+
 
 class TestReconcileAll:
     async def test_reconciles_every_cached_ticker(

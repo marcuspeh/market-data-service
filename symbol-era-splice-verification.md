@@ -100,7 +100,20 @@
 - **File:** `app/services/market_data_service.py` (lines 212–217, 564–577)
 - **Details:** `_sync_actions(ticker, cache_start, min(end, today))` bounds the corporate-action sync by the request's `end` rather than `today` (or `served.start - LOOKBACK .. today`). On a warm bar cache where newer actions have not yet been synced, a narrow-`to` request and a wide-`to` request miss the `_action_synced_window` cache check and can observe different action sets on disk.
 
-### 5. Weekly `reconcile_ticker` still refetches multi-era tickers in full
+### 5. ~~Weekly `reconcile_ticker` still refetches multi-era tickers in full~~ — **FIXED**
+
+> **Fix:** `_has_interior_gap` is replaced by `_missing_data_holes`, which
+> reuses the read path's era rule: a hole spanning at least
+> `ERA_GAP_MIN_SESSIONS` sessions is the seam between two issuers, not
+> missing data. `reconcile_ticker` now refetches only the holes that are
+> missing data, and only each hole's own span — not the whole covered
+> window.
+>
+> **Tests:** `test_a_symbol_era_boundary_is_not_refetched` and
+> `test_a_missing_session_is_repaired_with_a_narrow_fetch` in
+> `tests/app/services/test_reconciliation.py` — both fail against the
+> unfixed code and pass with it.
+
 - **File:** `app/services/market_data_service.py` (lines 447–468)
 - **Details:** `reconcile_ticker` was not updated for symbol eras and still calls `_has_interior_gap(cached_dates, first, historical_end)`, refetching `first..historical_end` whenever an era boundary exists.
 

@@ -419,10 +419,11 @@ class MarketDataService:
 
         Raw prices never need re-basing, so reconciliation only has to
         (a) merge the split/dividend records Polygon publishes for the
-        cached window and (b) fill the trading days between the newest
-        cached bar and yesterday. Both steps only ever add or replace
-        individual records, so a partial upstream response can never
-        destroy cached history.
+        cached window, (b) fill the trading days between the newest
+        cached bar and yesterday, and (c) repair the holes in the cached
+        extent that are missing data. All three steps only ever add or
+        replace individual records, so a partial upstream response can
+        never destroy cached history.
         """
         ticker = ticker.upper()
         today = Settings.now_ny_date()
@@ -462,39 +463,37 @@ class MarketDataService:
         )
 
         bars_written = 0
-        has_gap = False
-        if last >= historical_end:
-            # The cache already reaches the end of the window, so the
-            # interior is what decides whether a refetch is needed.
-            cached_dates = await asyncio.to_thread(
-                self._store.cached_dates, ticker, first, last
-            )
-            has_gap = self._has_interior_gap(
-                cached_dates, first, historical_end
-            )
-
-        if last < historical_end or has_gap:
-            try:
-                if last < historical_end:
-                    bars_written = await self._backfill_bars(
-                        ticker, last + timedelta(days=1), historical_end, today
+        try:
+            if last < historical_end:
+                # The cache stops short of the window's end: extend it.
+                bars_written = await self._backfill_bars(
+                    ticker, last + timedelta(days=1), historical_end, today
+                )
+            else:
+                # The cache already reaches the end of the window, so a hole
+                # in its interior is the only thing left to repair. The
+                # hole is refetched on its own: the covered window holds
+                # every bar already, and refetching it all would rewrite
+                # history the upstream has not changed.
+                cached_dates = await asyncio.to_thread(
+                    self._store.cached_dates, ticker, first, last
+                )
+                for hole_start, hole_end in self._missing_data_holes(
+                    cached_dates
+                ):
+                    bars_written += await self._backfill_bars(
+                        ticker, hole_start, hole_end, today
                     )
-                else:
-                    # The cache has disjoint spans; refetch the whole
-                    # covered window so the interior hole is filled.
-                    bars_written = await self._backfill_bars(
-                        ticker, first, historical_end, today
-                    )
-            except PolygonError as e:
-                log.error("Polygon bar refresh for %s failed: %s", ticker, e)
-                return {
-                    "ticker": ticker,
-                    "status": "error",
-                    "actions_fetched": len(fetched),
-                    "actions_stored": actions_stored,
-                    "bars_written": 0,
-                    "error": str(e),
-                }
+        except PolygonError as e:
+            log.error("Polygon bar refresh for %s failed: %s", ticker, e)
+            return {
+                "ticker": ticker,
+                "status": "error",
+                "actions_fetched": len(fetched),
+                "actions_stored": actions_stored,
+                "bars_written": bars_written,
+                "error": str(e),
+            }
 
         return {
             "ticker": ticker,
@@ -754,31 +753,31 @@ class MarketDataService:
         ]
         return reaching[-1] if reaching else None
 
-    def _has_interior_gap(
-        self, dates: list[date], start: date, end: date
-    ) -> bool:
-        """True when a session the exchange held is missing from the cache.
+    def _missing_data_holes(
+        self, dates: list[date]
+    ) -> list[tuple[date, date]]:
+        """The holes in a cached extent that are missing data.
 
         The calendar decides what a hole is: a session the exchange held
         that the cache does not hold is missing data, whatever the bars
         around it look like. A weekend or a holiday simply has no
         session, so it never reads as a hole.
 
-        ``dates`` must cover the ticker's *whole* cached extent, not just
-        ``start..end``. Only the sessions inside the cached span are
-        considered, so a session the cache never held — an uncovered
-        edge — is not mistaken for a hole, while one inside it always
-        is.
+        A hole spanning many sessions is the seam between two issuers'
+        histories rather than a gap in one issuer's history — the symbol
+        changed hands — so it is left alone, the same rule the read path
+        uses to split eras. A hole that wide is only filled when someone
+        reads the symbol: the read path asks the upstream about every
+        hole it has not already confirmed empty, so it repairs a long
+        gap the upstream does have bars for. Refetching it here would
+        cost a request per era of every ticker in the universe, every
+        week, to learn what the read path already knows.
         """
-        if len(dates) < 2:
-            # Fewer than two bars can't have an interior gap.
-            return False
-
-        cached = set(dates)
-        sessions = self._calendar.sessions_in_range(
-            max(start, dates[0]), min(end, dates[-1])
-        )
-        return any(session not in cached for session in sessions)
+        return [
+            (first, last)
+            for _, first, last, sessions in self._gaps(dates)
+            if sessions < ERA_GAP_MIN_SESSIONS
+        ]
 
     @staticmethod
     def _bar_date_ny(bar: dict[str, Any]) -> date:
