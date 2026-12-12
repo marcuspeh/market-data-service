@@ -150,6 +150,12 @@ class MarketDataService:
         backfilled_bars = 0
         segments: list[Segment] = []
         served: Segment | None = None
+        # The records that apply to the served bars are the ones from the
+        # era's own start: a dividend is sized against the close that
+        # preceded it, and the cash of one is stored in today's share
+        # basis, so it is brought back into the era's own basis before it
+        # is sized (see ``adjustments._cash_scale``).
+        action_start = start - LOOKBACK
 
         if start <= historical_end:
             cache_start = start - LOOKBACK
@@ -207,23 +213,31 @@ class MarketDataService:
                 if sessions >= ERA_GAP_MIN_SESSIONS
             }
 
+            segments = self._segments(window.dates, gaps, boundaries)
+            served = self._resolve_segment(segments, start, end)
+            if served is not None:
+                action_start = served.start - LOOKBACK
+
             # Corporate actions are refreshed independently of the bar
             # backfill: a split or dividend can be declared at any time, so
             # a warm cache must still pick it up. The TTL stops a burst of
             # requests from turning into a burst of upstream calls.
             #
+            # The window is the era's own history up to today, not the
+            # request's: the records on disk are what the adjustment is
+            # computed from, so a window bounded by the request would let
+            # two requests for the same era read different records — and
+            # price the same bar differently.
+            #
             # A failed sync is not fatal: the bars are cached either way,
             # so they are served with the actions already on disk rather
             # than failing the read because the actions endpoint is down.
             try:
-                await self._sync_actions(ticker, cache_start, min(end, today))
+                await self._sync_actions(ticker, action_start, today)
             except PolygonError as e:
                 log.error(
                     "Corporate action refresh failed for %s: %s", ticker, e
                 )
-
-            segments = self._segments(window.dates, gaps, boundaries)
-            served = self._resolve_segment(segments, start, end)
 
             # The adjustment is a property of the issuer's history, not of
             # the request: a dividend is sized against the close that
@@ -290,12 +304,6 @@ class MarketDataService:
                 log.info("Longbridge returned no bar for %s today", ticker)
 
         if served is not None:
-            # The records that apply to these bars are the ones inside
-            # this issuer's own history — and the cash of a dividend is
-            # stored in today's share basis, so it is brought back into
-            # this issuer's basis before it is sized (see
-            # ``adjustments._cash_scale``).
-            action_start = served.start - LOOKBACK
             action_end = today
             # The active issuer — the last segment — is still trading, so
             # its era runs up to today even though the cache only holds
@@ -305,7 +313,6 @@ class MarketDataService:
             # last bar.
             era_end = today if served is segments[-1] else served.end
         else:
-            action_start = start - LOOKBACK
             action_end = min(end, today)
             era_end = None
 
@@ -567,8 +574,13 @@ class MarketDataService:
 
         Skipped when a sync covering the same window ran within
         :data:`ACTION_SYNC_TTL_SECONDS`, so a burst of reads doesn't turn
-        into a burst of upstream calls. A request for a *wider* window
-        always syncs — the cached window wouldn't cover it.
+        into a burst of upstream calls. A different window always syncs —
+        the cached window wouldn't cover it.
+
+        The read path consumes the era's own history, so that is the
+        window the caller asks for: the records on disk are what the
+        adjustment is computed from, and a window bounded by the request
+        would let two requests for the same era read different records.
         """
         if end < start:
             return 0

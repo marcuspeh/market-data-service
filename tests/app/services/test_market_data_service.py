@@ -247,28 +247,50 @@ class TestHistoricalOnly:
 
         assert service._polygon.fetch_splits.call_count == 1
 
-    async def test_action_sync_runs_for_a_wider_window(
+    async def test_action_sync_runs_again_for_a_different_era(
         self, service: MarketDataService, store: MarketBarsStore, today: date
     ):
-        """A wider window isn't covered by the last sync, so it must re-sync."""
-        narrow_end = today - timedelta(days=10)
-        narrow_start = narrow_end - timedelta(days=4)
-        wide_end = today - timedelta(days=1)
-        wide_start = wide_end - timedelta(days=20)
+        """A sync for one era does not cover another era's records."""
+        end = today - timedelta(days=1)
+        start = end - timedelta(days=60)
+        sessions = service._calendar.sessions_in_range(start, end)
 
-        cache_start = min(narrow_start, wide_start) - LOOKBACK
+        # Two eras: a long hole between two spans.
+        store.write_bars("AAPL", [_bar(d) for d in sessions[:2]])
+        store.write_bars("AAPL", [_bar(d) for d in sessions[-2:]])
+        service._polygon.fetch_daily_bars = AsyncMock(return_value=[])
+
+        await service.get_bars("AAPL", start, sessions[1])
+        await service.get_bars("AAPL", start, end)
+
+        assert service._polygon.fetch_splits.call_count == 2
+
+    async def test_action_sync_window_is_the_era_not_the_request(
+        self, service: MarketDataService, store: MarketBarsStore, today: date
+    ):
+        """One sync covers every request for the same era.
+
+        The window is the era's own history up to today, so a narrow
+        request syncs what a wide one would — and the two share the sync
+        instead of fetching the same records twice.
+        """
+        end = today - timedelta(days=1)
+        start = end - timedelta(days=30)
+        wide_start = end - timedelta(days=60)
+
+        cache_start = wide_start - LOOKBACK
         store.write_bars(
             "AAPL",
             [
                 _bar(cache_start + timedelta(days=i))
-                for i in range((wide_end - cache_start).days + 1)
+                for i in range((end - cache_start).days + 1)
             ],
         )
 
-        await service.get_bars("AAPL", narrow_start, narrow_end)
-        await service.get_bars("AAPL", wide_start, wide_end)
+        await service.get_bars("AAPL", start, end)
+        await service.get_bars("AAPL", wide_start, end)
 
-        assert service._polygon.fetch_splits.call_count == 2
+        assert service._polygon.fetch_splits.call_count == 1
 
     async def test_backfills_from_polygon_for_missing_dates(
         self, service: MarketDataService, store: MarketBarsStore, today: date
@@ -1271,3 +1293,107 @@ class TestAdjustmentBasis:
         assert bars[sessions[0]]["close"] == pytest.approx(49.75)
         # The ex-date bar itself keeps its post-split price.
         assert bars[sessions[5]]["close"] == pytest.approx(50.0)
+
+    async def test_a_narrow_request_syncs_the_actions_a_wide_one_would(
+        self,
+        service: MarketDataService,
+        store: MarketBarsStore,
+        today: date,
+    ):
+        """The action sync must not be bounded by the request's window.
+
+        The records on disk are what the adjustment is computed from, so
+        a narrow request that synced only its own window would leave the
+        store without a later action — and the same bar would then be
+        priced differently than after a wide request.
+        """
+        end = today - timedelta(days=1)
+        start = end - timedelta(days=30)
+        sessions = service._calendar.sessions_in_range(start, end)
+
+        store.write_bars(
+            "AAPL", [_bar(d, close=100.0) for d in sessions]
+        )
+        # A split dated after the narrow window ends, before today.
+        split_at = end + timedelta(days=1)
+
+        def fetch_splits(
+            ticker: str, first: date, last: date
+        ) -> list[dict[str, Any]]:
+            # The upstream filters by execution date, as Polygon does.
+            if not first <= split_at <= last:
+                return []
+            return [
+                {
+                    "execution_date": split_at.isoformat(),
+                    "split_from": 1.0,
+                    "split_to": 2.0,
+                }
+            ]
+
+        service._polygon.fetch_splits = AsyncMock(side_effect=fetch_splits)
+
+        result = await service.get_bars("AAPL", start, end)
+
+        synced_start, synced_end = service._polygon.fetch_splits.await_args.args[1:]
+        assert synced_end == today, (
+            "the action sync was bounded by the request's end, so the "
+            "store is missing the actions a wider request would fetch"
+        )
+        assert synced_start == result["served_segment"]["start"] - LOOKBACK, (
+            "the action sync was bounded by the request's start, so the "
+            "store is missing the era's earlier records"
+        )
+
+    async def test_a_bar_is_priced_the_same_after_a_narrow_and_a_wide_request(
+        self,
+        service: MarketDataService,
+        store: MarketBarsStore,
+        today: date,
+    ):
+        """The records on disk must not depend on which request fetched them.
+
+        A split dated after a narrow request's end still rebases the bars
+        before it, so the narrow request must see it too — otherwise the
+        same bar carries two prices depending on the request that ran.
+        """
+        narrow_end = today - timedelta(days=10)
+        start = narrow_end - timedelta(days=30)
+        cache_start = start - LOOKBACK
+        sessions = service._calendar.sessions_in_range(cache_start, today)
+        in_window = [d for d in sessions if start <= d <= narrow_end]
+
+        store.write_bars(
+            "AAPL", [_bar(d, close=100.0) for d in sessions]
+        )
+        # A 2-for-1 between the narrow window's end and today.
+        split_at = narrow_end + timedelta(days=5)
+
+        def fetch_splits(
+            ticker: str, first: date, last: date
+        ) -> list[dict[str, Any]]:
+            # The upstream filters by execution date, as Polygon does.
+            if not first <= split_at <= last:
+                return []
+            return [
+                {
+                    "execution_date": split_at.isoformat(),
+                    "split_from": 1.0,
+                    "split_to": 2.0,
+                }
+            ]
+
+        service._polygon.fetch_splits = AsyncMock(side_effect=fetch_splits)
+
+        narrow = await service.get_bars("AAPL", start, narrow_end)
+        wide = await service.get_bars("AAPL", start, today)
+
+        narrow_closes = {b["date"]: b["close"] for b in narrow["bars"]}
+        wide_closes = {b["date"]: b["close"] for b in wide["bars"]}
+        assert narrow_closes
+        for bar_date, close in narrow_closes.items():
+            assert wide_closes[bar_date] == pytest.approx(close), (
+                f"{bar_date} was priced differently after a wider request"
+            )
+        # The split rebased the bars before it, in both requests.
+        assert narrow_closes[in_window[0]] == pytest.approx(50.0)

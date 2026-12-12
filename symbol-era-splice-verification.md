@@ -84,7 +84,19 @@
 - **File:** `app/services/market_data_service.py` (lines 168–197, 664–674)
 - **Details:** When `_confirm_holes` catches `PolygonError` and returns `0`, `get_bars` still unconditionally writes all `gaps` into `self._empty_holes[ticker]`. Any missing-data gap whose upstream check failed (e.g., HTTP 429/502) is then skipped for `BOUNDARY_TTL_SECONDS` (300s).
 
-### 4. `_sync_actions` window still depends on request `end`
+### 4. ~~`_sync_actions` window still depends on request `end`~~ — **FIXED**
+
+> **Fix:** the action sync now covers the era's own history up to
+> `today` — the same window the read path consumes — rather than the
+> request's window. `_confirm_holes`'s segment resolution moved above the
+> sync so the era is known before the window is computed.
+>
+> **Tests:** `test_action_sync_window_is_the_era_not_the_request`,
+> `test_a_narrow_request_syncs_the_actions_a_wide_one_would` and
+> `test_a_bar_is_priced_the_same_after_a_narrow_and_a_wide_request` in
+> `tests/app/services/test_market_data_service.py` — all fail against
+> the unfixed code and pass with it.
+
 - **File:** `app/services/market_data_service.py` (lines 212–217, 564–577)
 - **Details:** `_sync_actions(ticker, cache_start, min(end, today))` bounds the corporate-action sync by the request's `end` rather than `today` (or `served.start - LOOKBACK .. today`). On a warm bar cache where newer actions have not yet been synced, a narrow-`to` request and a wide-`to` request miss the `_action_synced_window` cache check and can observe different action sets on disk.
 
