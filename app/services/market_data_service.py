@@ -247,10 +247,10 @@ class MarketDataService:
 
         # The live bar belongs to the symbol's *current* issuer — the last
         # segment. Serving it next to an earlier issuer's bars would splice
-        # two securities together again.
-        live_is_current = not segments or (
-            served is not None and served is segments[-1]
-        )
+        # two securities together again. When no segment resolves for the
+        # request, no cached bar is served at all, so the live bar stands
+        # alone and is not a splice either.
+        live_is_current = served is None or served is segments[-1]
         if start <= today <= end and live_is_current:
             log.info(
                 "Fetching today's daily bar for %s from Longbridge", ticker

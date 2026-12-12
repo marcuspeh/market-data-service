@@ -635,6 +635,29 @@ class TestToday:
         assert len(result["bars"]) == 1
         assert result["bars"][0]["source"] == "longbridge"
 
+    async def test_live_bar_is_served_when_the_window_starts_after_the_cache(
+        self, service: MarketDataService, store: MarketBarsStore, today: date
+    ):
+        """A request that starts after the last cached bar still gets today.
+
+        The cache ends before the request's window opens, so no era
+        resolves for it and no cached bar is served. The live bar is the
+        symbol's current issuer's, so it must not be dropped with them.
+        """
+        last_cached = today - timedelta(days=2)
+        store.write_bars("AAPL", [_bar(last_cached)])
+        service._polygon.fetch_daily_bars = AsyncMock(return_value=[])
+        service._longbridge.fetch_today_bar = AsyncMock(
+            return_value=_longbridge_bar(_ts_for_ny(today))
+        )
+
+        result = await service.get_bars(
+            "AAPL", last_cached + timedelta(days=1), today
+        )
+
+        assert [b["date"] for b in result["bars"]] == [today]
+        assert result["bars"][0]["source"] == "longbridge"
+
 
 class TestErrorMapping:
     async def test_polygon_error_propagates(
