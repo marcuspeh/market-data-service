@@ -599,11 +599,19 @@ class MarketDataService:
         self._action_synced_window[ticker] = (start, end)
         return stored
 
-    @staticmethod
     def _backfill_window(
-        start: date, end: date, extent: tuple[date, date] | None
+        self,
+        start: date,
+        end: date,
+        extent: tuple[date, date] | None,
     ) -> tuple[date, date] | None:
         """Smallest Polygon range that fills the cache's uncovered edges.
+
+        The cache's edges are sessions, but the request's edges are
+        calendar days: a request that ends on a Saturday reaches no
+        session past the last cached bar. Comparing raw dates would call
+        that edge uncovered and refetch the whole history for nothing, so
+        an edge counts as uncovered only when it holds a session.
 
         Interior holes are deliberately left alone: ``write_bars`` always
         persists a whole fetched range, so a gap inside the cached extent
@@ -613,12 +621,22 @@ class MarketDataService:
             return (start, end)
 
         first, last = extent
-        if start < first and last < end:
+        left = (
+            self._calendar.sessions_in_range(start, first - timedelta(days=1))
+            if start < first
+            else []
+        )
+        right = (
+            self._calendar.sessions_in_range(last + timedelta(days=1), end)
+            if last < end
+            else []
+        )
+        if left and right:
             # The cache is an interior slice of the request.
             return (start, end)
-        if start < first:
+        if left:
             return (start, min(end, first - timedelta(days=1)))
-        if last < end:
+        if right:
             return (max(start, last + timedelta(days=1)), end)
         return None
 

@@ -325,41 +325,56 @@ class TestHistoricalOnly:
 
 
 class TestBackfillWindow:
-    def test_none_extent_covers_request(self):
+    def test_none_extent_covers_request(self, service: MarketDataService):
         start, end = date(2025, 1, 1), date(2025, 3, 1)
-        assert MarketDataService._backfill_window(start, end, None) == (start, end)
+        assert service._backfill_window(start, end, None) == (start, end)
 
-    def test_fully_cached_window_needs_no_fetch(self):
+    def test_fully_cached_window_needs_no_fetch(self, service: MarketDataService):
         start, end = date(2025, 1, 1), date(2025, 3, 1)
         extent = (date(2024, 12, 1), date(2025, 4, 1))
-        assert MarketDataService._backfill_window(start, end, extent) is None
+        assert service._backfill_window(start, end, extent) is None
 
-    def test_extends_left_only(self):
+    def test_extends_left_only(self, service: MarketDataService):
         start, end = date(2025, 1, 1), date(2025, 3, 1)
         extent = (date(2025, 1, 15), date(2025, 4, 1))
-        assert MarketDataService._backfill_window(start, end, extent) == (
+        assert service._backfill_window(start, end, extent) == (
             start,
             date(2025, 1, 14),
         )
 
-    def test_extends_right_only(self):
+    def test_extends_right_only(self, service: MarketDataService):
         start, end = date(2025, 1, 1), date(2025, 3, 1)
         extent = (date(2024, 12, 1), date(2025, 2, 1))
-        assert MarketDataService._backfill_window(start, end, extent) == (
+        assert service._backfill_window(start, end, extent) == (
             date(2025, 2, 2),
             end,
         )
 
-    def test_extends_both_when_cache_is_interior(self):
+    def test_extends_both_when_cache_is_interior(self, service: MarketDataService):
         start, end = date(2025, 1, 1), date(2025, 3, 1)
         extent = (date(2025, 1, 20), date(2025, 2, 1))
-        assert MarketDataService._backfill_window(start, end, extent) == (start, end)
+        assert service._backfill_window(start, end, extent) == (start, end)
 
-    def test_interior_holes_are_not_refetched(self):
+    def test_interior_holes_are_not_refetched(self, service: MarketDataService):
         """A gap inside the cached extent is a non-trading day, not a hole."""
         start, end = date(2025, 1, 1), date(2025, 3, 1)
         extent = (start, end)
-        assert MarketDataService._backfill_window(start, end, extent) is None
+        assert service._backfill_window(start, end, extent) is None
+
+    def test_edges_without_a_session_are_not_refetched(
+        self, service: MarketDataService
+    ):
+        """A request that ends on a weekend reaches no session past the cache.
+
+        The cached bars already cover every session the request reaches,
+        so nothing is missing even though the request's raw dates reach
+        past the cache's edges.
+        """
+        # 2025-01-04 is a Saturday and 2025-02-01 is a Saturday; the
+        # cached extent runs from the Monday after to the Friday before.
+        start, end = date(2025, 1, 4), date(2025, 2, 1)
+        extent = (date(2025, 1, 6), date(2025, 1, 31))
+        assert service._backfill_window(start, end, extent) is None
 
 
 class TestInteriorGaps:
