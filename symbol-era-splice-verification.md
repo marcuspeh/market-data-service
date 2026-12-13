@@ -22,12 +22,12 @@
 
 | Check | Command | Outcome | Notes |
 |---|---|---|---|
-| Main test suite | `uv run pytest -v` | **339 passed** (14.65s) | Includes new `TestSymbolEras` and `TestAdjustmentBasis` cases using mocked upstreams (`AsyncMock`) |
-| Python SDK tests | `sdk/python/.venv/bin/pytest sdk/python/tests -v` | **16 passed** (0.05s) | Existing client tests pass; no tests exercise `segments`, `served_segment`, or `truncated` |
+| Main test suite | `uv run pytest -v` | **348 passed** (16.02s) | Includes new `TestSymbolEras`, `TestAdjustmentBasis` and `TestReconcileTicker` cases using mocked upstreams (`AsyncMock`) |
+| Python SDK tests | `sdk/python/.venv/bin/pytest sdk/python/tests -v` | **16 passed** (0.07s) | Existing client tests pass; no tests exercise `segments`, `served_segment`, or `truncated` |
 | Schema & Python SDK round-trip | Inline Python checks via `.venv/bin/python` and `sdk/python/.venv/bin/python` | **Passed** | Verified `build_bars_response` serialization and `_build_bars_response` deserialization of `Segment` / `truncated` |
 | `write_bars` idempotency | Inline Python check via `.venv/bin/python` | **Passed** | Verified `write_bars` returns `1` on first write and `0` on rewrite of the same date |
 | Go SDK | `cd sdk/go && go test ./...` | Builds / no test files | Package compiles (`[no test files]`) |
-| Linter | `uv run ruff check .` | Not run (`ruff` not installed in env) | — |
+| Linter | `uv run ruff check .` | 119 pre-existing errors | None introduced by this branch; the 4 in the touched files are pre-existing (`G010` ×2, `UP017`, `RUF007`) |
 
 ---
 
