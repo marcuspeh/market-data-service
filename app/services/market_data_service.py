@@ -711,7 +711,7 @@ class MarketDataService:
     @staticmethod
     def _segments(
         dates: list[date],
-        gaps: list[tuple[int, date, date]],
+        gaps: list[tuple[int, date, date, int]],
         boundaries: set[tuple[date, date]],
     ) -> list[Segment]:
         """Split the cached dates into one run per issuer."""

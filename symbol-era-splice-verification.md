@@ -22,7 +22,7 @@
 
 | Check | Command | Outcome | Notes |
 |---|---|---|---|
-| Main test suite | `uv run pytest -v` | **348 passed** (16.02s) | Includes new `TestSymbolEras`, `TestAdjustmentBasis` and `TestReconcileTicker` cases using mocked upstreams (`AsyncMock`) |
+| Main test suite | `uv run pytest -v` | **351 passed** (16.15s) | Includes new `TestSymbolEras`, `TestAdjustmentBasis`, `TestReconcileTicker` and `TestSegmentAnnotations` cases using mocked upstreams (`AsyncMock`) |
 | Python SDK tests | `sdk/python/.venv/bin/pytest sdk/python/tests -v` | **16 passed** (0.07s) | Existing client tests pass; no tests exercise `segments`, `served_segment`, or `truncated` |
 | Schema & Python SDK round-trip | Inline Python checks via `.venv/bin/python` and `sdk/python/.venv/bin/python` | **Passed** | Verified `build_bars_response` serialization and `_build_bars_response` deserialization of `Segment` / `truncated` |
 | `write_bars` idempotency | Inline Python check via `.venv/bin/python` | **Passed** | Verified `write_bars` returns `1` on first write and `0` on rewrite of the same date |
@@ -117,7 +117,21 @@
 - **File:** `app/services/market_data_service.py` (lines 447–468)
 - **Details:** `reconcile_ticker` was not updated for symbol eras and still calls `_has_interior_gap(cached_dates, first, historical_end)`, refetching `first..historical_end` whenever an era boundary exists.
 
-### 6. Minor type-hint and count edge cases
+### 6. ~~Minor type-hint and count edge cases~~ — **FIXED**
+
+> **Fix:** `_segments` now annotates `gaps` as the 4-tuples `_gaps`
+> returns, and a drift guard asserts the two agree. `write_bars`
+> deduplicates by date before writing, so a date that arrives twice is
+> one date of history: counted once and stored once, whichever branch
+> runs.
+>
+> **Tests:** `test_the_new_count_matches_the_merged_count` and
+> `test_a_duplicate_date_keeps_one_row` in
+> `tests/app/services/test_market_bars_store.py`, plus
+> `test_segments_annotates_the_gaps_the_gaps_helper_returns` in
+> `tests/app/services/test_market_data_service.py` — all fail against
+> the unfixed code and pass with it.
+
 - **File:** `app/services/market_data_service.py` (line 686): `_segments` annotates `gaps` as `list[tuple[int, date, date]]`, whereas `_gaps` returns 4-tuples `list[tuple[int, date, date, int]]`.
 - **File:** `app/services/market_bars_store.py` (lines 370–378): `_write_year` counts unique dates on the `path.exists()` branch (`len({...} - known)`) but `len(new_df)` on a new file.
 

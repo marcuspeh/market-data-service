@@ -123,6 +123,28 @@ class TestWriteRead:
         assert len(result) == 1
         assert result[0]["close"] == 200.5
 
+    def test_the_new_count_matches_the_merged_count(self, store: MarketBarsStore):
+        """A duplicate date counts once, whether or not the file exists.
+
+        The count is the number of *new bar dates*, so it must not depend
+        on whether the ticker's file was already there.
+        """
+        ts = _ts_for_ny(date(2024, 6, 1))
+        fresh = store.write_bars("AAPL", [_bar(ts), _bar(ts)])
+        assert fresh == 1
+
+        # The same duplicate against a file that already exists.
+        store.write_bars("MSFT", [_bar(ts)])
+        existing = store.write_bars("MSFT", [_bar(ts), _bar(ts)])
+        assert existing == 0
+
+    def test_a_duplicate_date_keeps_one_row(self, store: MarketBarsStore):
+        """A date written twice is one date, not two."""
+        ts = _ts_for_ny(date(2024, 6, 1))
+        store.write_bars("AAPL", [_bar(ts), _bar(ts)])
+        result = store.read_range("AAPL", date(2024, 6, 1), date(2024, 6, 1))
+        assert len(result) == 1
+
     def test_out_of_range_read_filtered(self, store: MarketBarsStore):
         store.write_bars("AAPL", [_bar(_ts_for_ny(date(2024, 6, 1)))])
 

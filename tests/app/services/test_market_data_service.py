@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, get_type_hints
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -1136,6 +1136,19 @@ class TestSymbolEras:
 
         second = await service.get_bars("AAPL", start, end)
         assert second["backfilled_bars"] == 0
+
+
+class TestSegmentAnnotations:
+    """The gaps a segment is built from are the gaps the gaps helper makes.
+
+    The two are separate methods, so their shapes have to agree for the
+    unpack inside ``_segments`` to bind the right names.
+    """
+
+    def test_segments_annotates_the_gaps_the_gaps_helper_returns(self):
+        produced = get_type_hints(MarketDataService._gaps)["return"]
+        consumed = get_type_hints(MarketDataService._segments)["gaps"]
+        assert consumed == produced
 
 
 class TestAdjustmentBasis:

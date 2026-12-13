@@ -337,13 +337,18 @@ class MarketBarsStore:
 
         Returns the number of bar dates that were not already cached —
         the count of *new* history, not the count of rows written. A
-        refetch of the same range therefore reports zero.
+        refetch of the same range therefore reports zero. A date that
+        arrives twice in one call is one date of history, so it is
+        counted once and stored once.
         """
         if not bars:
             return 0
 
         rows = [_bar_to_row(b, ticker) for b in bars]
         df = pd.DataFrame(rows)
+        # A date fetched twice is one date of history: the later bar
+        # wins, as it does for a date rewritten by a later call.
+        df = df.drop_duplicates(subset=[DATE_COL], keep='last')
 
         added = 0
         for year, year_df in df.groupby(DATE_COL + "_year", sort=True):
@@ -352,7 +357,7 @@ class MarketBarsStore:
 
         log.info(
             "Wrote %d bars for %s into %d yearly file(s)",
-            len(bars), ticker, df[DATE_COL + "_year"].nunique(),
+            len(df), ticker, df[DATE_COL + "_year"].nunique(),
         )
         return added
 
