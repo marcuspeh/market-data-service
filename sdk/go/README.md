@@ -45,6 +45,14 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	if bars.Truncated {
+		// The window reaches into more than one issuer's history; only
+		// the served segment's bars are returned.
+		log.Printf("%s spans %d segments", bars.Ticker, len(bars.Segments))
+		if served := bars.ServedSegment; served != nil {
+			log.Printf("serving %s..%s", served.StartDateOnly(), served.EndDateOnly())
+		}
+	}
 	for _, b := range bars.Bars {
 		// A bar has no Date field — its identity is the timestamp, which
 		// for a daily bar is NY midnight.
@@ -110,6 +118,15 @@ type BarsResponse struct {
 	To             string
 	BackfilledBars int
 	Bars           []Bar
+	Segments       []Segment
+	ServedSegment  *Segment
+	Truncated      bool
+}
+
+type Segment struct {
+	Start string
+	End   string
+	Bars  int
 }
 
 type BatchBarsResponse struct {
@@ -150,12 +167,35 @@ type MarketCalendarResponse struct {
 `Bar.VWAP` and `Bar.TradeCount` are pointers so the zero value (`nil`)
 distinguishes "absent" from 0. `MarketCalendarResponse.Open` and
 `.Close` are pointers for the same reason — `nil` means "the exchange
-did not hold a session that day".
+did not hold a session that day". `BarsResponse.ServedSegment` is a
+pointer for the same reason: `nil` means the response names no segment.
 
 `MarketCalendarResponse.Date` is a UTC-midnight marker
 (`"2026-11-27T00:00:00Z"`), not an instant: parsed as a `time.Time` and
 formatted in US/Eastern it gives the previous evening. Use
 `DateOnly()` to get the day the endpoint actually answered for.
+
+## Symbol eras
+
+A ticker symbol gets reused: `MON` was one company and is now another,
+and the upstream keeps each issuer's history under the symbol it traded
+with. One symbol's history can therefore cover two companies.
+
+The proxy serves **one issuer's run of bars at a time** and says so:
+
+- `Segments` — the issuers' runs the requested window reaches into
+- `ServedSegment` — the run the returned `Bars` belong to
+- `Truncated` — `true` when the window reaches into more than one run
+
+The bars of the other runs are withheld: they are a different security,
+and splicing them into one series reads as a market move that never
+happened. A consumer that stitches chunks together should check
+`Truncated` and treat a chunk boundary as a place where the price can
+step.
+
+`Segment.Start` and `.End` are UTC-midnight RFC3339 markers, not
+instants — use `StartDateOnly()` and `EndDateOnly()` for the calendar
+days the run covers.
 
 ## Error handling
 

@@ -26,7 +26,7 @@
 | Python SDK tests | `sdk/python/.venv/bin/pytest sdk/python/tests -v` | **16 passed** (0.07s) | Existing client tests pass; no tests exercise `segments`, `served_segment`, or `truncated` |
 | Schema & Python SDK round-trip | Inline Python checks via `.venv/bin/python` and `sdk/python/.venv/bin/python` | **Passed** | Verified `build_bars_response` serialization and `_build_bars_response` deserialization of `Segment` / `truncated` |
 | `write_bars` idempotency | Inline Python check via `.venv/bin/python` | **Passed** | Verified `write_bars` returns `1` on first write and `0` on rewrite of the same date |
-| Go SDK | `cd sdk/go && go test ./...` | Builds / no test files | Package compiles (`[no test files]`) |
+| Go SDK | `cd sdk/go && go test ./...` | **ok** | New `models_test.go` covers the symbol-era fields end to end through the client |
 | Linter | `uv run ruff check .` | 119 pre-existing errors | None introduced by this branch; the 4 in the touched files are pre-existing (`G010` ×2, `UP017`, `RUF007`) |
 
 ---
@@ -139,6 +139,6 @@
 
 ## Coverage & SDK Gaps
 
-- **Go SDK not updated:** `sdk/go/models.go` (lines 50–56) `BarsResponse` lacks `Segments`, `ServedSegment`, and `Truncated`. Existing Go callers still decode JSON without error, but cannot inspect `truncated` or `served_segment` via the SDK.
+- ~~**Go SDK not updated**~~ — **FIXED:** `sdk/go/models.go` `BarsResponse` now carries `Segments`, `ServedSegment` and `Truncated`, with a `Segment` type carrying `Start`, `End` and `Bars`. `sdk/go/models_test.go` is new: the SDK had no tests at all, which is why the gap went unnoticed. The tests decode both a multi-era and a single-era payload, and a payload that predates the fields.
 - **Missing API & SDK tests for new fields:** `segments`, `served_segment`, and `truncated` are not covered in `tests/app/api/test_market_data_batch_api.py` or `sdk/python/tests/test_client.py`, and `tests/app/services/test_adjustments.py` does not directly unit-test `era_end` or `_cash_scale`.
 - **T4 from `market-data-service-basis-break.md`:** Plausibility checks (`volume`/`trade_count`) on far-side bars were not implemented; instead, symbol eras are isolated via `segments` / `served_segment` / `truncated`. The untracked `market-data-service-basis-break.md` file remains in the working tree.

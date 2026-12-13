@@ -45,14 +45,67 @@ func (r *MarketCalendarResponse) DateOnly() string {
 	return r.Date
 }
 
+// Segment is one issuer's run of bars within a symbol's history.
+//
+// A ticker symbol gets reused, so a symbol's history can cover two
+// companies. Each segment is one issuer's run, separated from the next by
+// a symbol-era boundary.
+//
+// Start and End are UTC-midnight RFC3339 markers (e.g.
+// "2018-06-06T00:00:00Z"), not instants: parsed as a time.Time and
+// formatted in US/Eastern it yields the previous evening. Use
+// StartDateOnly and EndDateOnly to get the days the segment covers.
+type Segment struct {
+	Start string `json:"start"`
+	End   string `json:"end"`
+	Bars  int    `json:"bars"`
+}
+
+// StartDateOnly returns the first calendar day the segment covers, in
+// YYYY-MM-DD form.
+func (s *Segment) StartDateOnly() string {
+	return dateOnly(s.Start)
+}
+
+// EndDateOnly returns the last calendar day the segment covers, in
+// YYYY-MM-DD form.
+func (s *Segment) EndDateOnly() string {
+	return dateOnly(s.End)
+}
+
+// dateOnly trims an RFC3339 timestamp to its calendar day. The proxy
+// emits UTC-midnight markers, so the date is the first ten characters.
+func dateOnly(value string) string {
+	if len(value) >= 10 {
+		return value[:10]
+	}
+	return value
+}
+
 // BarsResponse matches the JSON shape returned by the
 // market-data-service `/market-data/{ticker}` endpoint.
+//
+// A symbol's history can cover two companies, and only one issuer's run
+// is served: the bars of the other segments are a different security and
+// are withheld. Segments lists the issuers' runs the window reaches into,
+// ServedSegment is the run the returned bars belong to, and Truncated
+// reports that the window reached into more than one run.
 type BarsResponse struct {
 	Ticker         string `json:"ticker"`
 	From           string `json:"from"`
 	To             string `json:"to"`
 	BackfilledBars int    `json:"backfilled_bars"`
 	Bars           []Bar  `json:"bars"`
+	// Segments are the issuers' runs of bars the requested window
+	// reaches into. A symbol whose history covers two companies has
+	// more than one.
+	Segments []Segment `json:"segments"`
+	// ServedSegment is the segment the bars belong to. The bars of the
+	// other segments are not served — they are a different security.
+	ServedSegment *Segment `json:"served_segment"`
+	// Truncated is true when the requested window reaches into more than
+	// one segment, so the bars of the other segments are withheld.
+	Truncated bool `json:"truncated"`
 }
 
 // BatchBarsResponse matches the JSON shape returned by the
