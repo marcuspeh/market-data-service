@@ -4,17 +4,35 @@ from __future__ import annotations
 import asyncio
 import threading
 import time
+from collections.abc import Awaitable, Callable, Hashable
 from datetime import date, datetime, timezone
 from typing import Any
 
-from longbridge.openapi import AdjustType, Config, Period, QuoteContext  # type: ignore[import-not-found]
+from longbridge.openapi import (  # type: ignore[import-not-found]
+    AdjustType,
+    Config,
+    Period,
+    QuoteContext,
+    TradeSessions,
+)
 
 from app.config.settings import NY_TZ, Settings, ny_from_ts, ny_now
 from app.logging_setup import client
+from app.services.intervals import Interval
 
 log = client()
 
 DEFAULT_CACHE_TTL_SECONDS = 30.0  # 30 seconds
+
+# Longbridge's ``Period`` for each intraday interval. The map lives here
+# rather than in ``app.services.intervals`` so each vendor's mapping stays
+# in that vendor's client.
+PERIODS: dict[Interval, Period] = {
+    Interval.MIN_1: Period.Min_1,
+    Interval.MIN_5: Period.Min_5,
+    Interval.MIN_15: Period.Min_15,
+    Interval.MIN_30: Period.Min_30,
+}
 
 
 class LongbridgeError(RuntimeError):
@@ -33,8 +51,8 @@ class LongbridgeClient:
         self._settings = settings
         self._cache_ttl_seconds = cache_ttl_seconds
 
-        self._cache: dict[tuple[str, date], tuple[dict[str, Any] | None, float]] = {}
-        self._inflight: dict[tuple[str, date], asyncio.Future] = {}
+        self._cache: dict[tuple[Any, ...], tuple[Any, float]] = {}
+        self._inflight: dict[tuple[Any, ...], asyncio.Future] = {}
         self._lock = threading.Lock()
 
         # Lazy so the service boots without LONGBRIDGE_* credentials.
@@ -69,15 +87,22 @@ class LongbridgeClient:
             return "https://openapi.longbridge.cn"
         return None
 
-    async def fetch_today_bar(self, ticker: str) -> dict[str, Any] | None:
-        """Fetch today's single daily bar for ``ticker``; returns None if none yet."""
-        key = (ticker.upper(), self._today_ny())
+    async def _cached(
+        self,
+        key: Hashable,
+        fetch: Callable[[], Awaitable[Any]],
+    ) -> Any:
+        """Return the cached value for ``key``, calling ``fetch`` on a miss.
+
+        Concurrent callers with the same key share one in-flight future, so a
+        burst of requests for the same ticker makes a single upstream call.
+        """
         now = time.monotonic()
 
         with self._lock:
             cached = self._cache.get(key)
             if cached is not None and cached[1] > now:
-                log.debug("Longbridge cache hit for %s", ticker)
+                log.debug("Longbridge cache hit for %s", key)
                 return cached[0]
             self._cache.pop(key, None)
 
@@ -96,7 +121,7 @@ class LongbridgeClient:
             return await future
 
         try:
-            bar = await self._fetch_today_bar_uncached(ticker)
+            value = await fetch()
         except BaseException as e:
             with self._lock:
                 self._inflight.pop(key, None)
@@ -105,11 +130,80 @@ class LongbridgeClient:
             raise
         else:
             with self._lock:
-                self._cache[key] = (bar, now + self._cache_ttl_seconds)
+                self._cache[key] = (value, now + self._cache_ttl_seconds)
                 self._inflight.pop(key, None)
                 if not future.done():
-                    future.set_result(bar)
-            return bar
+                    future.set_result(value)
+            return value
+
+    async def fetch_today_bar(self, ticker: str) -> dict[str, Any] | None:
+        """Fetch today's single daily bar for ``ticker``; returns None if none yet."""
+        key = (ticker.upper(), self._today_ny())
+        return await self._cached(key, lambda: self._fetch_today_bar_uncached(ticker))
+
+    async def fetch_session_bars(
+        self,
+        ticker: str,
+        interval: Interval,
+        count: int,
+    ) -> list[dict[str, Any]]:
+        """Fetch today's intraday candles for ``ticker`` at ``interval``.
+
+        The candles come back in the Polygon raw shape so the daily and the
+        intraday upstreams can be handled identically.  ``count`` is capped at
+        the 1000 candles Longbridge returns per request.
+        """
+        key = (ticker.upper(), interval, self._today_ny())
+        return await self._cached(
+            key,
+            lambda: self._fetch_session_bars_uncached(ticker, interval, count),
+        )
+
+    async def _fetch_session_bars_uncached(
+        self,
+        ticker: str,
+        interval: Interval,
+        count: int,
+    ) -> list[dict[str, Any]]:
+        """Pull today's intraday candles on a worker thread."""
+        symbol = self._format_symbol(ticker)
+        timeout = self._settings.longbridge_timeout_seconds
+        # Longbridge caps how many candles one call returns.
+        requested = min(count, 1000)
+
+        def _call() -> list[Any]:
+            return self._ensure_ctx().candlesticks(
+                symbol,
+                PERIODS[interval],
+                requested,
+                AdjustType.NoAdjust,
+                TradeSessions.Intraday,
+            )
+
+        try:
+            candles = await asyncio.wait_for(
+                asyncio.to_thread(_call), timeout=timeout
+            )
+        except asyncio.TimeoutError as e:
+            raise LongbridgeError(
+                f"Longbridge request for {ticker} timed out after {timeout}s"
+            ) from e
+        except Exception as e:
+            raise LongbridgeError(f"Longbridge request for {ticker} failed: {e}") from e
+
+        return [
+            {
+                "t": self._intraday_candle_ms(candle),
+                "o": float(candle.open),
+                "h": float(candle.high),
+                "l": float(candle.low),
+                "c": float(candle.close),
+                "v": float(candle.volume or 0),
+                "vw": None,  # Longbridge intraday bars don't expose VWAP
+                "n": None,  # Longbridge intraday bars don't expose trade count
+            }
+            for candle in candles
+        ]
 
     async def _fetch_today_bar_uncached(self, ticker: str) -> dict[str, Any] | None:
         """Pull the most recent daily candle on a worker thread."""
@@ -221,6 +315,32 @@ class LongbridgeClient:
             .timestamp()
             * 1000
         )
+
+    @staticmethod
+    def _intraday_candle_ms(candle: Any) -> int:
+        """Return the epoch-ms of an intraday candle's real instant.
+
+        A daily candle's timestamp is the session *date*, so ``_candle_ts_ms``
+        collapses it to NY midnight.  An intraday candle's timestamp is a real
+        clock time, so it must be kept as the instant it names: collapsing it
+        would destroy the bar times.
+
+        A naive timestamp holds US/Eastern wall-clock fields — the same
+        convention ``_candle_ts_ms`` documents — so it is anchored to ET
+        rather than read as UTC.
+        """
+        ts = candle.timestamp
+        if isinstance(ts, datetime):
+            if ts.tzinfo is None:
+                # Naive: the fields are already the ET wall clock.
+                if NY_TZ is None:  # pragma: no cover - Python <3.9
+                    ts = ts.replace(tzinfo=timezone.utc)
+                else:
+                    ts = ts.replace(tzinfo=NY_TZ)
+            ts = ts.astimezone(timezone.utc)
+        else:  # pragma: no cover - defensive for future SDK shapes
+            ts = datetime.fromtimestamp(int(ts), tz=timezone.utc)
+        return int(ts.timestamp() * 1000)
 
     @staticmethod
     def _today_ny() -> date:

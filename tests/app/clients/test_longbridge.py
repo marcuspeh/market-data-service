@@ -7,9 +7,11 @@ from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
+from longbridge.openapi import AdjustType, Period, TradeSessions  # type: ignore[import-not-found]
 
 from app.clients.longbridge import LongbridgeClient, LongbridgeError
 from app.config.settings import NY_TZ, Settings, ny_from_ts, ny_now
+from app.services.intervals import Interval
 from tests.conftest import FakeSettings
 
 
@@ -449,3 +451,203 @@ class TestTodayNycTimezone:
         monkeypatch.setattr("app.config.settings.datetime", _FakeDatetime)
         assert ny_now() == fake_ny_now
         assert LongbridgeClient._today_ny() == fake_ny_now.date()
+
+
+def _candle(timestamp: datetime) -> MagicMock:
+    """A fake Longbridge candle carrying an intraday timestamp."""
+    candle = MagicMock(
+        open=1.0, high=2.0, low=0.5, close=1.5, volume=100, turnover=150
+    )
+    candle.timestamp = timestamp
+    return candle
+
+
+class TestSessionBarsRequest:
+    """``fetch_session_bars`` must speak Longbridge's intraday dialect."""
+
+    @pytest.mark.parametrize(
+        ("interval", "period"),
+        [
+            (Interval.MIN_1, Period.Min_1),
+            (Interval.MIN_5, Period.Min_5),
+            (Interval.MIN_15, Period.Min_15),
+            (Interval.MIN_30, Period.Min_30),
+        ],
+    )
+    async def test_each_interval_maps_to_its_period(
+        self,
+        fake_settings: FakeSettings,
+        interval: Interval,
+        period: Period,
+    ):
+        client = _make_client(fake_settings)
+        client._ctx.candlesticks.return_value = []
+
+        await client.fetch_session_bars("AAPL", interval, 10)
+
+        call = client._ctx.candlesticks.call_args
+        assert call.args[0] == "AAPL.US"
+        assert call.args[1] == period
+
+    async def test_trade_sessions_intraday_is_requested(
+        self, fake_settings: FakeSettings
+    ):
+        client = _make_client(fake_settings)
+        client._ctx.candlesticks.return_value = []
+
+        await client.fetch_session_bars("AAPL", Interval.MIN_5, 10)
+
+        call = client._ctx.candlesticks.call_args
+        assert call.args[3] == AdjustType.NoAdjust
+        assert call.args[4] == TradeSessions.Intraday
+
+    async def test_count_below_the_cap_is_passed_through(
+        self, fake_settings: FakeSettings
+    ):
+        client = _make_client(fake_settings)
+        client._ctx.candlesticks.return_value = []
+
+        await client.fetch_session_bars("AAPL", Interval.MIN_5, 78)
+
+        assert client._ctx.candlesticks.call_args.args[2] == 78
+
+    async def test_count_is_clamped_to_1000(self, fake_settings: FakeSettings):
+        """Longbridge returns at most 1000 candles per request."""
+        client = _make_client(fake_settings)
+        client._ctx.candlesticks.return_value = []
+
+        await client.fetch_session_bars("AAPL", Interval.MIN_1, 5000)
+
+        assert client._ctx.candlesticks.call_args.args[2] == 1000
+
+
+class TestSessionBarsCandles:
+    """The candles come back in the Polygon raw shape."""
+
+    async def test_timestamps_are_real_instants_not_ny_midnight(
+        self, fake_settings: FakeSettings
+    ):
+        """An intraday bar keeps its clock time; the daily collapse would lose it."""
+        client = _make_client(fake_settings)
+        candle = _candle(datetime(2026, 11, 5, 10, 5))
+        client._ctx.candlesticks.return_value = [candle]
+
+        bars = await client.fetch_session_bars("AAPL", Interval.MIN_5, 10)
+
+        expected = int(
+            datetime(2026, 11, 5, 10, 5, tzinfo=NY_TZ)
+            .astimezone(timezone.utc)
+            .timestamp()
+            * 1000
+        )
+        assert bars[0]["t"] == expected
+        assert bars[0]["t"] != LongbridgeClient._candle_ts_ms(candle)
+
+    async def test_aware_timestamp_is_converted_not_reinterpreted(
+        self, fake_settings: FakeSettings
+    ):
+        client = _make_client(fake_settings)
+        candle = _candle(datetime(2026, 11, 5, 15, 5, tzinfo=timezone.utc))
+        client._ctx.candlesticks.return_value = [candle]
+
+        bars = await client.fetch_session_bars("AAPL", Interval.MIN_5, 10)
+
+        expected = int(
+            datetime(2026, 11, 5, 15, 5, tzinfo=timezone.utc).timestamp() * 1000
+        )
+        assert bars[0]["t"] == expected
+
+    async def test_bar_shape(self, fake_settings: FakeSettings):
+        client = _make_client(fake_settings)
+        candle = _candle(datetime(2026, 11, 5, 10, 5))
+        client._ctx.candlesticks.return_value = [candle]
+
+        bars = await client.fetch_session_bars("AAPL", Interval.MIN_5, 10)
+
+        assert bars == [
+            {
+                "t": bars[0]["t"],
+                "o": 1.0,
+                "h": 2.0,
+                "l": 0.5,
+                "c": 1.5,
+                "v": 100.0,
+                "vw": None,
+                "n": None,
+            }
+        ]
+
+
+class TestSessionBarsCache:
+    """The intraday cache is keyed by ticker, interval and session date."""
+
+    async def test_second_call_within_ttl_is_served_from_cache(
+        self, fake_settings: FakeSettings
+    ):
+        client = _make_client(fake_settings, ttl=60.0)
+        client._ctx.candlesticks.return_value = [
+            _candle(datetime(2026, 11, 5, 10, 5))
+        ]
+
+        r1 = await client.fetch_session_bars("AAPL", Interval.MIN_5, 10)
+        r2 = await client.fetch_session_bars("AAPL", Interval.MIN_5, 10)
+
+        assert r1 == r2
+        assert client._ctx.candlesticks.call_count == 1
+
+    async def test_a_different_interval_is_a_different_entry(
+        self, fake_settings: FakeSettings
+    ):
+        client = _make_client(fake_settings, ttl=60.0)
+        client._ctx.candlesticks.return_value = [
+            _candle(datetime(2026, 11, 5, 10, 5))
+        ]
+
+        await client.fetch_session_bars("AAPL", Interval.MIN_1, 10)
+        await client.fetch_session_bars("AAPL", Interval.MIN_5, 10)
+
+        assert client._ctx.candlesticks.call_count == 2
+
+    async def test_a_different_day_is_a_different_entry(
+        self, fake_settings: FakeSettings, monkeypatch: pytest.MonkeyPatch
+    ):
+        client = _make_client(fake_settings, ttl=60.0)
+        client._ctx.candlesticks.return_value = [
+            _candle(datetime(2026, 11, 5, 10, 5))
+        ]
+        monkeypatch.setattr(
+            LongbridgeClient, "_today_ny", staticmethod(lambda: date(2026, 11, 5))
+        )
+        await client.fetch_session_bars("AAPL", Interval.MIN_5, 10)
+
+        monkeypatch.setattr(
+            LongbridgeClient, "_today_ny", staticmethod(lambda: date(2026, 11, 6))
+        )
+        await client.fetch_session_bars("AAPL", Interval.MIN_5, 10)
+
+        assert client._ctx.candlesticks.call_count == 2
+
+    async def test_daily_and_intraday_entries_do_not_collide(
+        self, fake_settings: FakeSettings
+    ):
+        """The daily key is ``(ticker, today)``; the intraday one adds the interval."""
+        client = _make_client(fake_settings, ttl=60.0)
+        client._ctx.candlesticks.return_value = [
+            _candle(datetime(2026, 11, 5, 10, 5))
+        ]
+
+        async def fake_run(self: LongbridgeClient, ticker: str) -> dict[str, Any]:
+            return _bar(timestamp=1)
+
+        client._fetch_today_bar_uncached = fake_run.__get__(client)  # type: ignore[method-assign]
+
+        await client.fetch_today_bar("AAPL")
+        await client.fetch_session_bars("AAPL", Interval.MIN_5, 10)
+
+        assert len(client._cache) == 2
+        assert ("AAPL", LongbridgeClient._today_ny()) in client._cache
+        assert (
+            "AAPL",
+            Interval.MIN_5,
+            LongbridgeClient._today_ny(),
+        ) in client._cache
