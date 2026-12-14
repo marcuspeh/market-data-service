@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -327,5 +328,224 @@ func TestGetBarsBatchCarriesTheSymbolEraFields(t *testing.T) {
 	}
 	if resp.Results[0].ServedSegment == nil {
 		t.Error("ServedSegment = nil, want the segment the bars belong to")
+	}
+}
+
+// The proxy reports the bar size it served, so a caller can tell a daily
+// answer from an intraday one.
+func TestBarsResponseDecodesTheInterval(t *testing.T) {
+	const body = `{
+      "ticker": "AAPL",
+      "from": "2026-03-02T00:00:00Z",
+      "to": "2026-03-02T00:00:00Z",
+      "interval": "5m",
+      "backfilled_bars": 0,
+      "bars": []
+    }`
+
+	var resp BarsResponse
+	if err := json.Unmarshal([]byte(body), &resp); err != nil {
+		t.Fatalf("decode failed: %v", err)
+	}
+	if got, want := resp.Interval, "5m"; got != want {
+		t.Errorf("Interval = %q, want %q", got, want)
+	}
+}
+
+// A proxy that predates the interval field must still decode. The struct
+// itself stays empty; the client fills in the default.
+func TestBarsResponseDecodesWithoutTheInterval(t *testing.T) {
+	var resp BarsResponse
+	if err := json.Unmarshal([]byte(singleEraBody), &resp); err != nil {
+		t.Fatalf("decode failed: %v", err)
+	}
+	if resp.Interval != "" {
+		t.Errorf("Interval = %q, want empty", resp.Interval)
+	}
+}
+
+// GetBars must stay wire-identical to what it was before intervals
+// existed: external consumers pin this signature.
+func TestGetBarsSendsNoInterval(t *testing.T) {
+	var query string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		query = r.URL.RawQuery
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(singleEraBody))
+	}))
+	defer server.Close()
+
+	client := NewClient(server.URL)
+	if _, err := client.GetBars(
+		context.Background(),
+		"AAPL",
+		time.Date(2026, 3, 2, 0, 0, 0, 0, time.UTC),
+		time.Date(2026, 3, 2, 0, 0, 0, 0, time.UTC),
+	); err != nil {
+		t.Fatalf("GetBars failed: %v", err)
+	}
+
+	if strings.Contains(query, "interval") {
+		t.Errorf("query = %q, want no interval parameter", query)
+	}
+}
+
+func TestGetBarsWithIntervalSendsTheInterval(t *testing.T) {
+	var query string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		query = r.URL.RawQuery
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(singleEraBody))
+	}))
+	defer server.Close()
+
+	client := NewClient(server.URL)
+	if _, err := client.GetBarsWithInterval(
+		context.Background(),
+		"AAPL",
+		time.Date(2026, 3, 2, 0, 0, 0, 0, time.UTC),
+		time.Date(2026, 3, 2, 0, 0, 0, 0, time.UTC),
+		"5m",
+	); err != nil {
+		t.Fatalf("GetBarsWithInterval failed: %v", err)
+	}
+
+	if got, want := query, "from=2026-03-02&interval=5m&to=2026-03-02"; got != want {
+		t.Errorf("query = %q, want %q", got, want)
+	}
+}
+
+func TestGetBarsBatchSendsNoInterval(t *testing.T) {
+	var body []byte
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ = io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"results": [], "errors": []}`))
+	}))
+	defer server.Close()
+
+	client := NewClient(server.URL)
+	if _, err := client.GetBarsBatch(
+		context.Background(),
+		[]string{"AAPL"},
+		time.Date(2026, 3, 2, 0, 0, 0, 0, time.UTC),
+		time.Time{},
+	); err != nil {
+		t.Fatalf("GetBarsBatch failed: %v", err)
+	}
+
+	var decoded map[string]interface{}
+	if err := json.Unmarshal(body, &decoded); err != nil {
+		t.Fatalf("decode failed: %v", err)
+	}
+	if _, ok := decoded["interval"]; ok {
+		t.Errorf("body = %s, want no interval field", body)
+	}
+}
+
+func TestGetBarsBatchWithIntervalSendsTheInterval(t *testing.T) {
+	var body []byte
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ = io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"results": [], "errors": []}`))
+	}))
+	defer server.Close()
+
+	client := NewClient(server.URL)
+	if _, err := client.GetBarsBatchWithInterval(
+		context.Background(),
+		[]string{"AAPL"},
+		time.Date(2026, 3, 2, 0, 0, 0, 0, time.UTC),
+		time.Time{},
+		"1m",
+	); err != nil {
+		t.Fatalf("GetBarsBatchWithInterval failed: %v", err)
+	}
+
+	var decoded map[string]interface{}
+	if err := json.Unmarshal(body, &decoded); err != nil {
+		t.Fatalf("decode failed: %v", err)
+	}
+	if got, want := decoded["interval"], "1m"; got != want {
+		t.Errorf("interval = %v, want %q", got, want)
+	}
+}
+
+// A proxy that predates the interval field sends no interval; the
+// effective interval is still daily, so the client fills it in.
+func TestGetBarsDefaultsTheIntervalToDaily(t *testing.T) {
+	server := httptest.NewServer(serveBody(singleEraBody))
+	defer server.Close()
+
+	client := NewClient(server.URL)
+	resp, err := client.GetBars(
+		context.Background(),
+		"AAPL",
+		time.Date(2026, 3, 2, 0, 0, 0, 0, time.UTC),
+		time.Date(2026, 3, 2, 0, 0, 0, 0, time.UTC),
+	)
+	if err != nil {
+		t.Fatalf("GetBars failed: %v", err)
+	}
+
+	if got, want := resp.Interval, "1d"; got != want {
+		t.Errorf("Interval = %q, want %q", got, want)
+	}
+}
+
+// A proxy that does report the interval keeps it.
+func TestGetBarsKeepsTheReportedInterval(t *testing.T) {
+	const body = `{
+      "ticker": "AAPL",
+      "from": "2026-03-02T00:00:00Z",
+      "to": "2026-03-02T00:00:00Z",
+      "interval": "5m",
+      "backfilled_bars": 0,
+      "bars": []
+    }`
+
+	server := httptest.NewServer(serveBody(body))
+	defer server.Close()
+
+	client := NewClient(server.URL)
+	resp, err := client.GetBars(
+		context.Background(),
+		"AAPL",
+		time.Date(2026, 3, 2, 0, 0, 0, 0, time.UTC),
+		time.Date(2026, 3, 2, 0, 0, 0, 0, time.UTC),
+	)
+	if err != nil {
+		t.Fatalf("GetBars failed: %v", err)
+	}
+
+	if got, want := resp.Interval, "5m"; got != want {
+		t.Errorf("Interval = %q, want %q", got, want)
+	}
+}
+
+// The batch results carry the same default.
+func TestGetBarsBatchDefaultsTheIntervalToDaily(t *testing.T) {
+	const body = `{"results": [` + singleEraBody + `], "errors": []}`
+
+	server := httptest.NewServer(serveBody(body))
+	defer server.Close()
+
+	client := NewClient(server.URL)
+	resp, err := client.GetBarsBatch(
+		context.Background(),
+		[]string{"AAPL"},
+		time.Date(2026, 3, 2, 0, 0, 0, 0, time.UTC),
+		time.Date(2026, 3, 2, 0, 0, 0, 0, time.UTC),
+	)
+	if err != nil {
+		t.Fatalf("GetBarsBatch failed: %v", err)
+	}
+
+	if len(resp.Results) != 1 {
+		t.Fatalf("len(Results) = %d, want 1", len(resp.Results))
+	}
+	if got, want := resp.Results[0].Interval, "1d"; got != want {
+		t.Errorf("Interval = %q, want %q", got, want)
 	}
 }

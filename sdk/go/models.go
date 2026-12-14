@@ -124,6 +124,10 @@ type BarsResponse struct {
 	// Truncated is true when the requested window reaches into more than
 	// one segment, so the bars of the other segments are withheld.
 	Truncated bool `json:"truncated"`
+	// Interval is the bar size the bars came in ("1d", "1m", "5m",
+	// "15m", "30m"). A proxy that predates the field sends no interval;
+	// the client then fills in "1d", the effective interval.
+	Interval string `json:"interval"`
 }
 
 // BatchBarsResponse matches the JSON shape returned by the

@@ -102,11 +102,31 @@ func (c *Client) GetConstituentsRange(ctx context.Context, symbol string, from, 
 
 // GetBars returns daily OHLCV bars for `ticker` between `from` (inclusive)
 // and `to` (inclusive, defaults to today on the proxy side).
+//
+// The signature is fixed by external consumers that declare a
+// MarketSource interface, so the interval lives in
+// GetBarsWithInterval instead.
 func (c *Client) GetBars(ctx context.Context, ticker string, from, to time.Time) (*BarsResponse, error) {
+	return c.getBars(ctx, ticker, from, to, "")
+}
+
+// GetBarsWithInterval returns OHLCV bars for `ticker` at the given
+// interval ("1d", "1m", "5m", "15m", "30m") between `from` (inclusive)
+// and `to` (inclusive, defaults to today on the proxy side).
+func (c *Client) GetBarsWithInterval(ctx context.Context, ticker string, from, to time.Time, interval string) (*BarsResponse, error) {
+	return c.getBars(ctx, ticker, from, to, interval)
+}
+
+func (c *Client) getBars(ctx context.Context, ticker string, from, to time.Time, interval string) (*BarsResponse, error) {
 	q := url.Values{}
 	q.Set("from", from.Format("2006-01-02"))
 	if !to.IsZero() {
 		q.Set("to", to.Format("2006-01-02"))
+	}
+	// An empty interval leaves the parameter off the wire, so a daily
+	// request is byte-identical to one made before intervals existed.
+	if interval != "" {
+		q.Set("interval", interval)
 	}
 
 	endpoint := fmt.Sprintf("%s/market-data/%s?%s", c.baseURL, url.PathEscape(ticker), q.Encode())
@@ -119,6 +139,11 @@ func (c *Client) GetBars(ctx context.Context, ticker string, from, to time.Time)
 	if err := c.do(ctx, req, &result); err != nil {
 		return nil, err
 	}
+	// A proxy that predates the interval field leaves it empty; the
+	// effective interval is still daily.
+	if result.Interval == "" {
+		result.Interval = "1d"
+	}
 	return &result, nil
 }
 
@@ -126,13 +151,33 @@ func (c *Client) GetBars(ctx context.Context, ticker string, from, to time.Time)
 // over the same window. The proxy fetches the symbols independently: one
 // symbol failing upstream comes back in Errors instead of failing the
 // whole call.
+//
+// The signature is fixed by external consumers that declare a
+// MarketSource interface, so the interval lives in
+// GetBarsBatchWithInterval instead.
 func (c *Client) GetBarsBatch(ctx context.Context, symbols []string, from, to time.Time) (*BatchBarsResponse, error) {
+	return c.getBarsBatch(ctx, symbols, from, to, "")
+}
+
+// GetBarsBatchWithInterval returns OHLCV bars for several symbols at
+// once, over the same window, at the given interval ("1d", "1m", "5m",
+// "15m", "30m").
+func (c *Client) GetBarsBatchWithInterval(ctx context.Context, symbols []string, from, to time.Time, interval string) (*BatchBarsResponse, error) {
+	return c.getBarsBatch(ctx, symbols, from, to, interval)
+}
+
+func (c *Client) getBarsBatch(ctx context.Context, symbols []string, from, to time.Time, interval string) (*BatchBarsResponse, error) {
 	body := map[string]interface{}{
 		"symbols": symbols,
 		"from":    from.Format("2006-01-02"),
 	}
 	if !to.IsZero() {
 		body["to"] = to.Format("2006-01-02")
+	}
+	// An empty interval leaves the field out of the body, so a daily
+	// request is byte-identical to one made before intervals existed.
+	if interval != "" {
+		body["interval"] = interval
 	}
 
 	payload, err := json.Marshal(body)
@@ -150,6 +195,13 @@ func (c *Client) GetBarsBatch(ctx context.Context, symbols []string, from, to ti
 	var result BatchBarsResponse
 	if err := c.do(ctx, req, &result); err != nil {
 		return nil, err
+	}
+	// A proxy that predates the interval field leaves it empty; the
+	// effective interval is still daily.
+	for i := range result.Results {
+		if result.Results[i].Interval == "" {
+			result.Results[i].Interval = "1d"
+		}
 	}
 	return &result, nil
 }

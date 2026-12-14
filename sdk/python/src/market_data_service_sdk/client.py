@@ -151,6 +151,7 @@ def _build_bars_response(payload: dict) -> BarsResponse:
             _build_segment(served) if served is not None else None
         ),
         truncated=bool(payload.get("truncated", False)),
+        interval=str(payload.get("interval", "1d")),
     )
 
 
@@ -282,11 +283,21 @@ class MarketDataClient(_BaseClient):
         ticker: str,
         from_: date,
         to: Optional[date] = None,
+        *,
+        interval: str = "1d",
     ) -> BarsResponse:
+        """Return OHLCV bars for a ticker over a closed date range.
+
+        ``interval`` selects the bar size ("1d", "1m", "5m", "15m",
+        "30m"). The default is left out of the request, so the proxy
+        keeps serving daily bars.
+        """
         ticker = ticker.upper()
         params: dict[str, str] = {"from": from_.isoformat()}
         if to is not None:
             params["to"] = to.isoformat()
+        if interval != "1d":
+            params["interval"] = interval
 
         url = f"{self._base_url}/market-data/{quote(ticker, safe='')}"
         response = await self._http.get(url, params=params)
@@ -299,11 +310,16 @@ class MarketDataClient(_BaseClient):
         symbols: list[str],
         from_: date,
         to: Optional[date] = None,
+        *,
+        interval: str = "1d",
     ) -> BatchBarsResponse:
         """Return bars for several symbols in one request.
 
         The proxy fetches the symbols independently: one symbol failing
         upstream comes back in ``errors`` instead of failing the call.
+
+        ``interval`` selects the bar size ("1d", "1m", "5m", "15m",
+        "30m"). The default is left out of the request body.
         """
         body: dict[str, object] = {
             "symbols": [s.upper() for s in symbols],
@@ -311,6 +327,8 @@ class MarketDataClient(_BaseClient):
         }
         if to is not None:
             body["to"] = to.isoformat()
+        if interval != "1d":
+            body["interval"] = interval
 
         url = f"{self._base_url}/market-data/batch"
         response = await self._http.post(url, json=body)
@@ -419,11 +437,21 @@ class SyncMarketDataClient(_BaseClient):
         ticker: str,
         from_: date,
         to: Optional[date] = None,
+        *,
+        interval: str = "1d",
     ) -> BarsResponse:
+        """Return OHLCV bars for a ticker over a closed date range.
+
+        ``interval`` selects the bar size ("1d", "1m", "5m", "15m",
+        "30m"). The default is left out of the request, so the proxy
+        keeps serving daily bars.
+        """
         ticker = ticker.upper()
         params: dict[str, str] = {"from": from_.isoformat()}
         if to is not None:
             params["to"] = to.isoformat()
+        if interval != "1d":
+            params["interval"] = interval
 
         url = f"{self._base_url}/market-data/{quote(ticker, safe='')}"
         response = self._http.get(url, params=params)
@@ -436,11 +464,16 @@ class SyncMarketDataClient(_BaseClient):
         symbols: list[str],
         from_: date,
         to: Optional[date] = None,
+        *,
+        interval: str = "1d",
     ) -> BatchBarsResponse:
         """Return bars for several symbols in one request.
 
         The proxy fetches the symbols independently: one symbol failing
         upstream comes back in ``errors`` instead of failing the call.
+
+        ``interval`` selects the bar size ("1d", "1m", "5m", "15m",
+        "30m"). The default is left out of the request body.
         """
         body: dict[str, object] = {
             "symbols": [s.upper() for s in symbols],
@@ -448,6 +481,8 @@ class SyncMarketDataClient(_BaseClient):
         }
         if to is not None:
             body["to"] = to.isoformat()
+        if interval != "1d":
+            body["interval"] = interval
 
         url = f"{self._base_url}/market-data/batch"
         response = self._http.post(url, json=body)

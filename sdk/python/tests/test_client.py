@@ -401,6 +401,162 @@ async def test_get_bars_handles_null_vwap_and_trade_count() -> None:
 
 
 @pytest.mark.asyncio
+async def test_get_bars_sends_the_interval() -> None:
+    seen: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["url"] = str(request.url)
+        return httpx.Response(
+            200,
+            json={
+                "ticker": "AAPL",
+                "from": "2026-08-10",
+                "to": "2026-08-20",
+                "interval": "5m",
+                "backfilled_bars": 0,
+                "bars": [],
+            },
+        )
+
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(transport=transport) as http:
+        client = MarketDataClient(http_client=http)
+        result = await client.get_bars(
+            "AAPL",
+            from_=date(2026, 8, 10),
+            to=date(2026, 8, 20),
+            interval="5m",
+        )
+
+    assert "interval=5m" in seen["url"]
+    assert result.interval == "5m"
+
+
+@pytest.mark.asyncio
+async def test_get_bars_omits_the_default_interval() -> None:
+    seen: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["url"] = str(request.url)
+        return httpx.Response(
+            200,
+            json={
+                "ticker": "AAPL",
+                "from": "2026-08-10",
+                "to": "2026-08-20",
+                "backfilled_bars": 0,
+                "bars": [],
+            },
+        )
+
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(transport=transport) as http:
+        client = MarketDataClient(http_client=http)
+        result = await client.get_bars(
+            "AAPL", from_=date(2026, 8, 10), to=date(2026, 8, 20)
+        )
+
+    assert "interval=" not in seen["url"]
+    # A proxy that predates the field still decodes to the default.
+    assert result.interval == "1d"
+
+
+@pytest.mark.asyncio
+async def test_get_bars_batch_sends_the_interval() -> None:
+    seen: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["body"] = json.loads(request.content)
+        return httpx.Response(
+            200,
+            json={
+                "results": [
+                    {
+                        "ticker": "AAPL",
+                        "from": "2026-08-10",
+                        "to": "2026-08-20",
+                        "interval": "1m",
+                        "backfilled_bars": 0,
+                        "bars": [],
+                    }
+                ],
+                "errors": [],
+            },
+        )
+
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(transport=transport) as http:
+        client = MarketDataClient(http_client=http)
+        result = await client.get_bars_batch(
+            ["AAPL"], from_=date(2026, 8, 10), to=date(2026, 8, 20), interval="1m"
+        )
+
+    assert seen["body"]["interval"] == "1m"
+    assert result.results[0].interval == "1m"
+
+
+@pytest.mark.asyncio
+async def test_get_bars_batch_omits_the_default_interval() -> None:
+    seen: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["body"] = json.loads(request.content)
+        return httpx.Response(
+            200,
+            json={
+                "results": [
+                    {
+                        "ticker": "AAPL",
+                        "from": "2026-08-10",
+                        "to": "2026-08-20",
+                        "backfilled_bars": 0,
+                        "bars": [],
+                    }
+                ],
+                "errors": [],
+            },
+        )
+
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(transport=transport) as http:
+        client = MarketDataClient(http_client=http)
+        result = await client.get_bars_batch(
+            ["AAPL"], from_=date(2026, 8, 10), to=date(2026, 8, 20)
+        )
+
+    assert "interval" not in seen["body"]
+    assert result.results[0].interval == "1d"
+
+
+def test_sync_client_get_bars_sends_the_interval() -> None:
+    seen: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["url"] = str(request.url)
+        return httpx.Response(
+            200,
+            json={
+                "ticker": "AAPL",
+                "from": "2026-08-10",
+                "to": "2026-08-20",
+                "interval": "15m",
+                "backfilled_bars": 0,
+                "bars": [],
+            },
+        )
+
+    transport = httpx.MockTransport(handler)
+    with httpx.Client(transport=transport) as http:
+        client = SyncMarketDataClient(http_client=http)
+        result = client.get_bars(
+            "AAPL", from_=date(2026, 8, 10), to=date(2026, 8, 20), interval="15m"
+        )
+
+    assert "interval=15m" in seen["url"]
+    assert result.interval == "15m"
+
+
+@pytest.mark.asyncio
 async def test_get_bars_500_raises_service_error() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(502, json={"detail": "upstream error"})

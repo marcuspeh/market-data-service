@@ -104,6 +104,9 @@ class BarsResponse:
     #: True when the requested window reaches into more than one segment,
     #: so the bars of the other segments are withheld.
     truncated: bool = False
+    #: The bar size the bars came in ("1d", "1m", "5m", "15m", "30m").
+    #: Read defensively: a proxy that predates the field leaves it "1d".
+    interval: str = "1d"
 
     # Field aliases for round-tripping the API's JSON without renaming.
     # ``from`` is a Python keyword, so the wire name is exposed via the
