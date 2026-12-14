@@ -95,6 +95,22 @@ class Segment:
     bars: int
 
 
+@dataclass(frozen=True)
+class ResolvedHistory:
+    """The settled history a request resolves to.
+
+    The cached bars of the served era, together with the era boundaries
+    the request resolved to. The intraday path serves the same era, so
+    it needs the same resolution.
+    """
+
+    rows: list[dict[str, Any]]
+    backfilled_bars: int
+    segments: list[Segment]
+    served: Segment | None
+    action_start: date
+
+
 class MarketDataService:
     def __init__(
         self,
@@ -131,6 +147,150 @@ class MarketDataService:
         except Exception as e:  # noqa: BLE001 — shutdown must not raise
             log.warn("Closing the upstream client failed: %s", e)
 
+    async def resolve_history(
+        self,
+        ticker: str,
+        start: date,
+        end: date,
+        today: date,
+    ) -> ResolvedHistory:
+        """Resolve the settled history a request is served from.
+
+        The cache is read, its holes are repaired or confirmed empty, its
+        uncovered edges are backfilled, and the symbol era the request
+        resolves to is picked. The intraday path serves the same era, so
+        it reuses this resolution instead of resolving one of its own:
+        the eras come from the daily cache, and intraday bars must not
+        straddle the seam between two issuers.
+
+        ``today`` is passed in rather than read from the clock so the
+        caller controls it — the daily and the intraday path have to
+        resolve the same era for the same request.
+        """
+        historical_end = min(end, today - timedelta(days=1))
+        action_start = start - LOOKBACK
+
+        if start > historical_end:
+            # The request reaches no settled session, so there is no era
+            # to resolve and nothing to read.
+            return ResolvedHistory([], 0, [], None, action_start)
+
+        rows: list[dict[str, Any]] = []
+        backfilled_bars = 0
+        segments: list[Segment] = []
+        served: Segment | None = None
+
+        cache_start = start - LOOKBACK
+        window = await asyncio.to_thread(
+            self._store.read_window,
+            ticker,
+            cache_start,
+            historical_end,
+            before=today,
+        )
+
+        # A hole inside the cached extent is either missing data or the
+        # seam between two issuers' histories. The upstream knows
+        # which: the holes it still has are missing data — and the same
+        # fetch repairs them.
+        gaps = self._gaps(window.dates)
+        repaired, confirmed = await self._confirm_holes(
+            ticker, gaps, today
+        )
+        backfilled_bars += repaired
+
+        # Extend the uncovered edges of the request.
+        backfill = self._backfill_window(
+            cache_start, historical_end, window.extent
+        )
+        if backfill is not None:
+            backfilled_bars += await self._backfill_bars(
+                ticker, backfill[0], backfill[1], today
+            )
+
+        if repaired or backfill is not None:
+            # The writes above moved the cache on, and the window was
+            # read before them — so it is read again once they land.
+            window = await asyncio.to_thread(
+                self._store.read_window,
+                ticker,
+                cache_start,
+                historical_end,
+                before=today,
+            )
+            gaps = self._gaps(window.dates)
+
+        # Whatever is still missing is a hole the upstream has no data
+        # for. The ones spanning enough sessions are symbol-era
+        # boundaries; the shorter ones are an illiquid issuer's gaps.
+        if confirmed:
+            empty = {(first, last) for _, first, last, _ in gaps}
+            self._empty_holes[ticker] = (
+                time.monotonic(),
+                frozenset(empty),
+            )
+        boundaries = {
+            (first, last)
+            for _, first, last, sessions in gaps
+            if sessions >= ERA_GAP_MIN_SESSIONS
+        }
+
+        segments = self._segments(window.dates, gaps, boundaries)
+        served = self._resolve_segment(segments, start, end)
+        if served is not None:
+            action_start = served.start - LOOKBACK
+
+        # Corporate actions are refreshed independently of the bar
+        # backfill: a split or dividend can be declared at any time, so
+        # a warm cache must still pick it up. The TTL stops a burst of
+        # requests from turning into a burst of upstream calls.
+        #
+        # The window is the era's own history up to today, not the
+        # request's: the records on disk are what the adjustment is
+        # computed from, so a window bounded by the request would let
+        # two requests for the same era read different records — and
+        # price the same bar differently.
+        #
+        # A failed sync is not fatal: the bars are cached either way,
+        # so they are served with the actions already on disk rather
+        # than failing the read because the actions endpoint is down.
+        try:
+            await self._sync_actions(ticker, action_start, today)
+        except PolygonError as e:
+            log.error(
+                "Corporate action refresh failed for %s: %s", ticker, e
+            )
+
+        # The adjustment is a property of the issuer's history, not of
+        # the request: a dividend is sized against the close that
+        # preceded it, which may sit outside the requested window. So
+        # the era's own bars are read when the request does not already
+        # cover them.
+        segment_rows = window.rows
+        if served is not None and (
+            served.start < cache_start or served.end > historical_end
+        ):
+            era_window = await asyncio.to_thread(
+                self._store.read_window,
+                ticker,
+                served.start,
+                served.end,
+                before=today,
+            )
+            segment_rows = era_window.rows
+
+        rows.extend(
+            {**row, "source": "cache"}
+            for row in segment_rows
+            if row["date"] < today
+            and served is not None
+            and served.start <= row["date"] <= served.end
+        )
+
+        return ResolvedHistory(
+            rows, backfilled_bars, segments, served, action_start
+        )
+
     async def get_bars(
         self,
         ticker: str,
@@ -144,126 +304,18 @@ class MarketDataService:
 
         # The live trading day is the Nasdaq calendar day, not UTC.
         today = Settings.now_ny_date()
-        historical_end = min(end, today - timedelta(days=1))
 
-        rows: list[dict[str, Any]] = []
-        backfilled_bars = 0
-        segments: list[Segment] = []
-        served: Segment | None = None
+        history = await self.resolve_history(ticker, start, end, today)
+        rows = history.rows
+        backfilled_bars = history.backfilled_bars
+        segments = history.segments
+        served = history.served
         # The records that apply to the served bars are the ones from the
         # era's own start: a dividend is sized against the close that
         # preceded it, and the cash of one is stored in today's share
         # basis, so it is brought back into the era's own basis before it
         # is sized (see ``adjustments._cash_scale``).
-        action_start = start - LOOKBACK
-
-        if start <= historical_end:
-            cache_start = start - LOOKBACK
-            window = await asyncio.to_thread(
-                self._store.read_window,
-                ticker,
-                cache_start,
-                historical_end,
-                before=today,
-            )
-
-            # A hole inside the cached extent is either missing data or the
-            # seam between two issuers' histories. The upstream knows
-            # which: the holes it still has are missing data — and the same
-            # fetch repairs them.
-            gaps = self._gaps(window.dates)
-            repaired, confirmed = await self._confirm_holes(
-                ticker, gaps, today
-            )
-            backfilled_bars += repaired
-
-            # Extend the uncovered edges of the request.
-            backfill = self._backfill_window(
-                cache_start, historical_end, window.extent
-            )
-            if backfill is not None:
-                backfilled_bars += await self._backfill_bars(
-                    ticker, backfill[0], backfill[1], today
-                )
-
-            if repaired or backfill is not None:
-                # The writes above moved the cache on, and the window was
-                # read before them — so it is read again once they land.
-                window = await asyncio.to_thread(
-                    self._store.read_window,
-                    ticker,
-                    cache_start,
-                    historical_end,
-                    before=today,
-                )
-                gaps = self._gaps(window.dates)
-
-            # Whatever is still missing is a hole the upstream has no data
-            # for. The ones spanning enough sessions are symbol-era
-            # boundaries; the shorter ones are an illiquid issuer's gaps.
-            if confirmed:
-                empty = {(first, last) for _, first, last, _ in gaps}
-                self._empty_holes[ticker] = (
-                    time.monotonic(),
-                    frozenset(empty),
-                )
-            boundaries = {
-                (first, last)
-                for _, first, last, sessions in gaps
-                if sessions >= ERA_GAP_MIN_SESSIONS
-            }
-
-            segments = self._segments(window.dates, gaps, boundaries)
-            served = self._resolve_segment(segments, start, end)
-            if served is not None:
-                action_start = served.start - LOOKBACK
-
-            # Corporate actions are refreshed independently of the bar
-            # backfill: a split or dividend can be declared at any time, so
-            # a warm cache must still pick it up. The TTL stops a burst of
-            # requests from turning into a burst of upstream calls.
-            #
-            # The window is the era's own history up to today, not the
-            # request's: the records on disk are what the adjustment is
-            # computed from, so a window bounded by the request would let
-            # two requests for the same era read different records — and
-            # price the same bar differently.
-            #
-            # A failed sync is not fatal: the bars are cached either way,
-            # so they are served with the actions already on disk rather
-            # than failing the read because the actions endpoint is down.
-            try:
-                await self._sync_actions(ticker, action_start, today)
-            except PolygonError as e:
-                log.error(
-                    "Corporate action refresh failed for %s: %s", ticker, e
-                )
-
-            # The adjustment is a property of the issuer's history, not of
-            # the request: a dividend is sized against the close that
-            # preceded it, which may sit outside the requested window. So
-            # the era's own bars are read when the request does not already
-            # cover them.
-            segment_rows = window.rows
-            if served is not None and (
-                served.start < cache_start or served.end > historical_end
-            ):
-                era_window = await asyncio.to_thread(
-                    self._store.read_window,
-                    ticker,
-                    served.start,
-                    served.end,
-                    before=today,
-                )
-                segment_rows = era_window.rows
-
-            rows.extend(
-                {**row, "source": "cache"}
-                for row in segment_rows
-                if row["date"] < today
-                and served is not None
-                and served.start <= row["date"] <= served.end
-            )
+        action_start = history.action_start
 
         # The live bar belongs to the symbol's *current* issuer — the last
         # segment. Serving it next to an earlier issuer's bars would splice
