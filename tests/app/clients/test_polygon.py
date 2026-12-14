@@ -9,6 +9,7 @@ import httpx
 import pytest
 
 from app.clients.polygon import PolygonClient, PolygonError
+from app.services.intervals import Interval
 from tests.conftest import FakeSettings
 
 
@@ -291,6 +292,130 @@ class TestSharedHttpClient:
 
     async def test_aclose_is_a_no_op_before_any_call(self, client: PolygonClient):
         await client.aclose()
+
+
+class TestIntradayBars:
+    """The intraday aggregate path: URL, params, timeout and pagination."""
+
+    async def test_builds_correct_url_and_params_for_5m(
+        self, client: PolygonClient
+    ):
+        captured = {}
+
+        async def fake_get(self, url, *, params=None, headers=None, timeout=None):
+            captured["url"] = url
+            captured["params"] = params
+            captured["timeout"] = timeout
+            return _ok_response({"status": "OK", "results": []})
+
+        with patch.object(httpx.AsyncClient, "get", fake_get):
+            await client.fetch_intraday_bars(
+                "AAPL", Interval.MIN_5, date(2026, 12, 1), date(2026, 12, 10)
+            )
+
+        assert captured["url"] == (
+            "https://api.polygon.io/v2/aggs/ticker/AAPL/range"
+            "/5/minute/2026-12-01/2026-12-10"
+        )
+        assert captured["params"] == {
+            "adjusted": "false",
+            "sort": "asc",
+            "limit": 50000,
+        }
+
+    async def test_builds_correct_url_and_params_for_1m(
+        self, client: PolygonClient
+    ):
+        captured = {}
+
+        async def fake_get(self, url, *, params=None, headers=None, timeout=None):
+            captured["url"] = url
+            captured["params"] = params
+            return _ok_response({"status": "OK", "results": []})
+
+        with patch.object(httpx.AsyncClient, "get", fake_get):
+            await client.fetch_intraday_bars(
+                "AAPL", Interval.MIN_1, date(2026, 12, 1), date(2026, 12, 10)
+            )
+
+        assert captured["url"] == (
+            "https://api.polygon.io/v2/aggs/ticker/AAPL/range"
+            "/1/minute/2026-12-01/2026-12-10"
+        )
+        assert captured["params"]["limit"] == 50000
+        assert captured["params"]["adjusted"] == "false"
+        assert captured["params"]["sort"] == "asc"
+
+    async def test_overrides_the_timeout_for_intraday_pages(
+        self, client: PolygonClient
+    ):
+        """A 50k-bar page is ~10 MB and will not fit the 15 s default."""
+        captured = {}
+
+        async def fake_get(self, url, *, params=None, headers=None, timeout=None):
+            captured["timeout"] = timeout
+            return _ok_response({"status": "OK", "results": []})
+
+        with patch.object(httpx.AsyncClient, "get", fake_get):
+            await client.fetch_intraday_bars(
+                "AAPL", Interval.MIN_5, date(2026, 12, 1), date(2026, 12, 10)
+            )
+
+        assert captured["timeout"] == 60.0
+
+    async def test_daily_path_sends_no_timeout_override(
+        self, client: PolygonClient
+    ):
+        """The daily request must not carry a ``timeout`` kwarg at all."""
+        captured = {}
+
+        async def fake_get(self, url, **kwargs):
+            captured["kwargs"] = kwargs
+            return _ok_response({"status": "OK", "results": []})
+
+        with patch.object(httpx.AsyncClient, "get", fake_get):
+            await client.fetch_daily_bars(
+                "AAPL", date(2026, 7, 1), date(2026, 8, 1)
+            )
+
+        assert "timeout" not in captured["kwargs"]
+        assert captured["kwargs"]["params"] == {
+            "adjusted": "false",
+            "sort": "asc",
+            "limit": 5000,
+        }
+
+    async def test_follows_next_url_and_concatenates_results(
+        self, client: PolygonClient
+    ):
+        page2 = (
+            "https://api.polygon.io/v2/aggs/ticker/AAPL/range/5/minute/x/y"
+            "?cursor=2&limit=50000"
+        )
+        captured = []
+
+        async def fake_get(self, url, *, params=None, headers=None, timeout=None):
+            captured.append((url, params))
+            if len(captured) == 1:
+                return _ok_response(
+                    {
+                        "status": "OK",
+                        "results": [{"t": 1, "c": 1.0}],
+                        "next_url": page2,
+                    }
+                )
+            return _ok_response({"status": "OK", "results": [{"t": 2, "c": 2.0}]})
+
+        with patch.object(httpx.AsyncClient, "get", fake_get):
+            result = await client.fetch_intraday_bars(
+                "AAPL", Interval.MIN_5, date(2026, 12, 1), date(2026, 12, 10)
+            )
+
+        assert result == [{"t": 1, "c": 1.0}, {"t": 2, "c": 2.0}]
+        assert captured[0][1]["limit"] == 50000
+        # The second page carries its own query string — params are dropped.
+        assert captured[1][0] == page2
+        assert captured[1][1] is None
 
 
 class TestMissingApiKey:

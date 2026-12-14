@@ -5,6 +5,7 @@ import httpx
 
 from app.config.settings import Settings
 from app.logging_setup import client
+from app.services.intervals import Interval
 
 log = client()
 
@@ -74,6 +75,33 @@ class PolygonClient:
         }
         return await self._fetch_all(url, params, ticker)
 
+    async def fetch_intraday_bars(
+        self,
+        ticker: str,
+        interval: Interval,
+        start: date,
+        end: date,
+    ) -> list[dict[str, Any]]:
+        """Fetch unadjusted (raw) intraday aggregate bars for a span.
+
+        The 50,000-bar page is the largest Polygon allows and a full one
+        is roughly 10 MB, so the request needs a timeout far longer than
+        the 15 s the daily path uses.  Prices are raw for the same reason
+        the daily path's are: the cache stores vendor prices verbatim and
+        the adjusted view is rebuilt on read.
+        """
+        url = (
+            f"{self._settings.polygon_base_url}/v2/aggs/ticker/{ticker}/range"
+            f"/{interval.polygon_multiplier}/{interval.polygon_timespan}"
+            f"/{start.isoformat()}/{end.isoformat()}"
+        )
+        params: dict[str, Any] = {
+            "adjusted": "false",
+            "sort": "asc",
+            "limit": 50000,
+        }
+        return await self._fetch_all(url, params, ticker, timeout=60.0)
+
     async def fetch_splits(
         self,
         ticker: str,
@@ -117,8 +145,15 @@ class PolygonClient:
         url: str,
         params: dict[str, Any] | None,
         ticker: str,
+        *,
+        timeout: float | None = None,
     ) -> list[dict[str, Any]]:
-        """Page through a Polygon endpoint, concatenating ``results``."""
+        """Page through a Polygon endpoint, concatenating ``results``.
+
+        ``timeout`` overrides the client's default for this request only.
+        It is left out of the call entirely when unset, so the daily path
+        keeps using the shared client's timeout unchanged.
+        """
         if not self._settings.polygon_api_key:
             raise PolygonError("POLYGON_API_KEY is not configured")
 
@@ -137,8 +172,14 @@ class PolygonClient:
             seen_urls.add(url)
 
             log.info("Polygon GET %s", url)
+            # Built conditionally: passing ``timeout=None`` explicitly is
+            # not the same as not passing it, and the daily path must keep
+            # the client's own timeout.
+            kwargs: dict[str, Any] = {"params": params, "headers": headers}
+            if timeout is not None:
+                kwargs["timeout"] = timeout
             try:
-                resp = await client.get(url, params=params, headers=headers)
+                resp = await client.get(url, **kwargs)
                 resp.raise_for_status()
             except httpx.HTTPStatusError as e:
                 raise PolygonError(
