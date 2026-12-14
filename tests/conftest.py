@@ -65,6 +65,7 @@ class FakeSettings:
     max_concurrent_fetches: int = 32
     app_port: int = 3556
     market_calendar_name: str = "XNYS"
+    intraday_max_bars: int = 50_000
     longbridge_app_key: str = "test-app-key"
     longbridge_app_secret: str = "test-app-secret"
     longbridge_access_token: str = "test-access-token"
@@ -80,6 +81,10 @@ class FakeSettings:
     @property
     def corporate_actions_dir(self) -> Path:
         return Path(self.data_dir) / "corporate_actions"
+
+    @property
+    def market_intraday_dir(self) -> Path:
+        return Path(self.data_dir) / "market_intraday"
 
 
 @pytest.fixture

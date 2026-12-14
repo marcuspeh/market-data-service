@@ -25,6 +25,7 @@ class Settings(BaseSettings):
     # Layout: <data_dir>/market/<TICKER>/<YEAR>.parquet
     #         <data_dir>/corporate_actions/<TICKER>.parquet
     #         <data_dir>/constituents/<TICKER>.parquet
+    #         <data_dir>/market_intraday/<TICKER>/<INTERVAL>/<MONTH>.parquet
     data_dir: str = Field(default="./data")
 
     polygon_api_key: str = Field(default="")
@@ -42,6 +43,11 @@ class Settings(BaseSettings):
     # equities calendar; exchange_calendars aliases NYSE / NASDAQ / XNAS
     # to it, so the three are interchangeable.
     market_calendar_name: str = Field(default="XNYS")
+
+    # How many bars one intraday request may return. The bound is the
+    # service's, not the upstream's: a window that cannot be served is
+    # rejected before any upstream call is made.
+    intraday_max_bars: int = Field(default=50_000, ge=1)
 
     # Host port for the FastAPI app when run via docker-compose.
     app_port: int = Field(default=3556)
@@ -79,6 +85,10 @@ class Settings(BaseSettings):
     @property
     def corporate_actions_dir(self) -> Path:
         return Path(self.data_dir) / "corporate_actions"
+
+    @property
+    def market_intraday_dir(self) -> Path:
+        return Path(self.data_dir) / "market_intraday"
 
     @property
     def constituents_dir(self) -> Path:

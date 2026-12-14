@@ -291,6 +291,16 @@ class MarketDataService:
             rows, backfilled_bars, segments, served, action_start
         )
 
+    async def read_actions(
+        self, ticker: str, start: date, end: date
+    ) -> list[dict[str, Any]]:
+        """The ticker's corporate-action records over [start, end].
+
+        The intraday path prices its bars the same way the daily path
+        does, so it reads the same records from the same store.
+        """
+        return await asyncio.to_thread(self._actions.read, ticker, start, end)
+
     async def get_bars(
         self,
         ticker: str,
