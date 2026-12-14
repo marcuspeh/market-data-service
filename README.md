@@ -12,6 +12,10 @@ A small FastAPI service that:
 - **Serves today's bar live** from the [Longbridge OpenAPI](https://open.longbridge.com/)
   QuoteContext — the bar is never persisted because it may still be
   forming.
+- **Serves intraday bars** (`1m`, `5m`, `15m`, `30m`) next to the daily
+  ones, on demand and backfilled from Polygon.io. Only the regular
+  trading session is served — extended hours are dropped — and an
+  intraday bar's timestamp is its *close*.
 
 ## Project layout
 
@@ -33,6 +37,9 @@ A small FastAPI service that:
 │   │   ├── constituents_service.py    # Cache + fetch orchestration
 │   │   ├── constituents_scheduler.py  # APScheduler trigger
 │   │   ├── corporate_actions_store.py # Split/dividend parquet persistence
+│   │   ├── intraday_bars_service.py   # Intraday bars: cache + Polygon + Longbridge
+│   │   ├── intraday_bars_store.py     # Raw intraday OHLCV parquet persistence
+│   │   ├── intervals.py               # Bar intervals (1d / 1m / 5m / 15m / 30m)
 │   │   ├── market_bars_store.py       # Raw OHLCV parquet persistence
 │   │   ├── market_calendar.py         # Exchange calendar (holidays / early closes)
 │   │   ├── market_data_service.py     # Bar cache + Longbridge live bar
@@ -109,11 +116,12 @@ All settings come from environment variables (or a `.env` file via
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `DATA_DIR` | `./data` | Root for parquet cache (`market/`, `corporate_actions/`, `constituents/`) |
+| `DATA_DIR` | `./data` | Root for parquet cache (`market/`, `market_intraday/`, `corporate_actions/`, `constituents/`) |
 | `POLYGON_API_KEY` | _empty_ | Polygon.io API key |
 | `POLYGON_BASE_URL` | `https://api.polygon.io` | Override Polygon base URL (commented in `.env.example`) |
 | `MAX_CONCURRENT_FETCHES` | `32` | Symbols of a batch fetched at the same time; also sizes each service's HTTP connection pool. Lower it on a tier with a low request rate limit — Polygon's free tier allows 5 requests/minute |
 | `MARKET_CALENDAR_NAME` | `XNYS` | Exchange calendar backing `/market-calendar` (aliases: `NYSE`, `NASDAQ`, `XNAS`) |
+| `INTRADAY_MAX_BARS` | `50000` | How many bars one intraday request may return. A larger window is rejected with **400** before any upstream call is made |
 | `LONGBRIDGE_APP_KEY` | _empty_ | Longbridge OpenAPI app key |
 | `LONGBRIDGE_APP_SECRET` | _empty_ | Longbridge OpenAPI app secret |
 | `LONGBRIDGE_ACCESS_TOKEN` | _empty_ | Longbridge OpenAPI legacy access token |
@@ -213,9 +221,10 @@ Constituents snapshots are refreshed on a schedule by the in-process
 job in [`app/services/constituents_scheduler.py`](app/services/constituents_scheduler.py)
 (daily 8:30 AM America/New_York); there is no public refresh endpoint.
 
-### `GET /market-data/{ticker}?from={YYYY-MM-DD}&to={YYYY-MM-DD}`
+### `GET /market-data/{ticker}?from={YYYY-MM-DD}&to={YYYY-MM-DD}&interval={1d|1m|5m|15m|30m}`
 
-Returns **daily** OHLCV bars for a ticker. Historical bars
+Returns OHLCV bars for a ticker — **daily** bars by default, intraday
+bars when `interval` names one. Historical bars
 (`from..today-1`) are served from the local disk cache (parquet),
 backfilled from Polygon.io on miss. **Today's bar** is fetched live
 from Longbridge via `LongbridgeClient` and is **never persisted** —
@@ -229,6 +238,7 @@ requested window. See [Price adjustment](#price-adjustment).
 | --- | --- | --- | --- |
 | `from` | `YYYY-MM-DD` | required | Start date (inclusive) |
 | `to` | `YYYY-MM-DD` | today (NY) | End date (inclusive) |
+| `interval` | `1d`, `1m`, `5m`, `15m`, `30m` | `1d` | Bar interval. An unknown value is rejected with **422** by FastAPI's query validation |
 
 Each bar in the response is tagged with `source`:
 
@@ -244,27 +254,28 @@ curl 'http://localhost:3556/market-data/AAPL?from=2026-08-10'
 ```json
 {
   "ticker": "AAPL",
-  "from": "2026-08-10",
-  "to": "2026-08-20",
+  "from": "2026-08-10T00:00:00Z",
+  "to": "2026-08-20T00:00:00Z",
   "backfilled_bars": 0,
   "bars": [
-    {"date": "2026-08-10", "ticker": "AAPL",
+    {"ticker": "AAPL",
      "timestamp": 1786334400000,
      "open": 306.83, "high": 308.26, "low": 304.61, "close": 308.26,
      "volume": 44812503.00883, "vwap": 307.2588, "trade_count": 925003,
      "source": "cache"},
-    {"date": "2026-08-11", "ticker": "AAPL",
+    {"ticker": "AAPL",
      "timestamp": 1786420800000,
      "open": 307.75, "high": 309.97, "low": 302.79, "close": 304.91,
      "volume": 37476746.316505, "vwap": 305.6606, "trade_count": 762596,
      "source": "cache"},
-    "..."
-    {"ticker": "AAPL", "date": "2026-08-20",
+    "...",
+    {"ticker": "AAPL",
      "timestamp": 1787198400000,
      "open": 317.46, "high": 320.28, "low": 315.96, "close": 317.54,
      "volume": 266731.0, "vwap": 317.295, "trade_count": 91062,
      "source": "longbridge"}
-  ]
+  ],
+  "interval": "1d"
 }
 ```
 
@@ -272,6 +283,40 @@ curl 'http://localhost:3556/market-data/AAPL?from=2026-08-10'
 
 ```bash
 curl 'http://localhost:3556/market-data/AAPL?from=2026-07-01&to=2026-08-01'
+```
+
+**Intraday example — 5-minute bars over one session:**
+
+```bash
+curl 'http://localhost:3556/market-data/AAPL?from=2026-08-10&to=2026-08-10&interval=5m'
+```
+
+```json
+{
+  "ticker": "AAPL",
+  "from": "2026-08-10T00:00:00Z",
+  "to": "2026-08-10T00:00:00Z",
+  "backfilled_bars": 0,
+  "bars": [
+    {"ticker": "AAPL",
+     "timestamp": 1786368900000,
+     "open": 306.90, "high": 307.14, "low": 306.71, "close": 307.02,
+     "volume": 128344.5, "vwap": 306.98, "trade_count": 1421,
+     "source": "cache"},
+    {"ticker": "AAPL",
+     "timestamp": 1786369200000,
+     "open": 307.02, "high": 307.33, "low": 306.90, "close": 307.21,
+     "volume": 96412.0, "vwap": 307.08, "trade_count": 1104,
+     "source": "cache"},
+    "...",
+    {"ticker": "AAPL",
+     "timestamp": 1786392000000,
+     "open": 308.11, "high": 308.26, "low": 307.94, "close": 308.26,
+     "volume": 88410.0, "vwap": 308.10, "trade_count": 903,
+     "source": "cache"}
+  ],
+  "interval": "5m"
+}
 ```
 
 **Notes:**
@@ -293,9 +338,45 @@ curl 'http://localhost:3556/market-data/AAPL?from=2026-07-01&to=2026-08-01'
   US market is only 8 PM old, so the service still treats the prior
   US session as "today".
 
+**Intraday requests** (`interval` other than `1d`):
+
+- **Regular hours only.** Only the regular trading session is served:
+  09:30–16:00 ET, ending at 13:00 ET on an early close. Extended-hours
+  bars — pre-market and after-hours — are dropped before they are
+  cached.
+- **A bar's timestamp is its close.** An intraday bar's `timestamp` is
+  the bar's *close* time, not its start: the first 5-minute bar of a
+  session closes at 09:35 ET. Daily bars are the same idea taken to the
+  day — their timestamp is NY midnight.
+- **Today's bars are never persisted.** Settled history comes from
+  Polygon and is cached; the current session comes from Longbridge and
+  is served live.
+- **Bar cap.** One request may return at most `INTRADAY_MAX_BARS` bars
+  (default 50,000). A window over the cap is rejected with **400**
+  before any upstream call is made. What that buys, per interval:
+
+  | Interval | Bars / regular session | Bars / early close | Sessions within the cap | ≈ reach |
+  | --- | --- | --- | --- | --- |
+  | `1m` | 390 | 210 | ~128 | ~6 months |
+  | `5m` | 78 | 42 | ~641 | ~2.5 years |
+  | `15m` | 26 | 14 | ~1,923 | ~7.6 years |
+  | `30m` | 13 | 7 | ~3,846 | ~15 years |
+
+  Ten years of 1-minute bars is roughly a million bars, so it cannot be
+  one response: read a long 1m range as consecutive windows.
+- **`segments[].bars` counts daily bars.** The segment boundaries and
+  their counts come from the *daily* cache, so an intraday response
+  reports the same daily counts as the daily one — they are not the
+  number of intraday bars in the segment.
+- `interval` names the interval the bars came in at. It is `"1d"` when
+  the payload does not name one.
+- `from` and `to` are calendar-day markers, RFC3339 at UTC midnight
+  (`2026-08-10T00:00:00Z`): they identify the day, they are not
+  instants.
+
 ### `POST /market-data/batch`
 
-Returns daily OHLCV bars for **many symbols in one request** — the same
+Returns OHLCV bars for **many symbols in one request** — the same
 data as `GET /market-data/{ticker}`, for a list of tickers. Use it
 instead of looping over the single-symbol endpoint: one HTTP round trip
 instead of one per symbol.
@@ -305,20 +386,23 @@ instead of one per symbol.
 | `symbols` | `[]string` | required | Ticker symbols, e.g. `["AAPL", "MSFT"]`. Duplicates are collapsed. |
 | `from` | `YYYY-MM-DD` | required | Start date (inclusive) |
 | `to` | `YYYY-MM-DD` | today (NY) | End date (inclusive) |
+| `interval` | `1d`, `1m`, `5m`, `15m`, `30m` | `1d` | Bar interval. An unknown value is rejected with **422** by FastAPI's body validation. Omit it for daily bars. |
 
 ```bash
 curl -X POST 'http://localhost:3556/market-data/batch' \
   -H 'Content-Type: application/json' \
-  -d '{"symbols": ["AAPL", "MSFT"], "from": "2026-08-10", "to": "2026-08-20"}'
+  -d '{"symbols": ["AAPL", "MSFT"], "from": "2026-08-10", "to": "2026-08-20", "interval": "5m"}'
 ```
 
 ```json
 {
   "results": [
-    {"ticker": "AAPL", "from": "2026-08-10", "to": "2026-08-20",
-     "backfilled_bars": 0, "bars": [{"ticker": "AAPL", "...": "..."}]},
-    {"ticker": "MSFT", "from": "2026-08-10", "to": "2026-08-20",
-     "backfilled_bars": 0, "bars": [{"ticker": "MSFT", "...": "..."}]}
+    {"ticker": "AAPL", "from": "2026-08-10T00:00:00Z", "to": "2026-08-20T00:00:00Z",
+     "backfilled_bars": 0, "bars": [{"ticker": "AAPL", "...": "..."}],
+     "interval": "5m"},
+    {"ticker": "MSFT", "from": "2026-08-10T00:00:00Z", "to": "2026-08-20T00:00:00Z",
+     "backfilled_bars": 0, "bars": [{"ticker": "MSFT", "...": "..."}],
+     "interval": "5m"}
   ],
   "errors": []
 }
@@ -336,6 +420,10 @@ status the single-symbol endpoint would have returned:
 ```
 
 `results` and `errors` together account for every requested symbol.
+
+The bar cap is enforced per symbol: a symbol whose window is over the
+cap is reported in `errors` with `status_code` 400, not as a failed
+request.
 
 ### `GET /market-calendar?date={YYYY-MM-DD}`
 
@@ -402,15 +490,65 @@ curl 'http://localhost:3556/market-calendar?date=2026-11-27'
   **400** with the supported range in `detail`. A malformed date returns
   **422** from FastAPI's query validation.
 
+### SDKs
+
+Both SDKs take the interval as an argument and report the served one on
+the response (`BarsResponse.interval`, defaulting to `"1d"` when the
+server does not name one).
+
+**Python** — `interval` is keyword-only and defaults to `"1d"`:
+
+```python
+bars = await client.get_bars(
+    "AAPL",
+    from_=date(2026, 8, 10),
+    to=date(2026, 8, 20),
+    interval="5m",
+)
+batch = await client.get_bars_batch(
+    ["AAPL", "MSFT"],
+    from_=date(2026, 8, 10),
+    to=date(2026, 8, 20),
+    interval="5m",
+)
+```
+
+**Go** — the interval lives on two new methods, `GetBarsWithInterval` and
+`GetBarsBatchWithInterval`:
+
+```go
+bars, err := client.GetBarsWithInterval(ctx, "AAPL", from, to, "5m")
+batch, err := client.GetBarsBatchWithInterval(ctx, []string{"AAPL", "MSFT"}, from, to, "5m")
+```
+
+`GetBars` and `GetBarsBatch` keep their existing signatures and send no
+interval: those signatures are fixed by an external consumer that
+declares a `MarketSource` interface, so they could not take one.
+
+The default is left out of the request in both SDKs, so a daily request
+is byte-identical to one made before intervals existed.
+
+**Timeout.** The Python SDK's default timeout is 10 seconds. A cold
+intraday request at the bar cap can take several seconds — long enough
+to outlast it — so **retry on timeout**; the second request is served
+from the cache the first one warmed.
+
 ## Price adjustment
 
-Two stores are kept side by side:
+Three stores are kept side by side:
 
 - `data/market/` — raw OHLCV bars, one parquet file per ticker per year.
+- `data/market_intraday/` — raw intraday OHLCV bars, one parquet file per
+  ticker, per interval, per **month**:
+  `data/market_intraday/<TICKER>/<INTERVAL>/<YYYY-MM>.parquet`
+  (e.g. `data/market_intraday/AAPL/5m/2026-08.parquet`). It is a separate
+  root from the daily cache, so the daily cache's `.price_basis` wipe
+  logic is untouched. **Today's bars are never persisted** — the current
+  session is served live from Longbridge.
 - `data/corporate_actions/` — one parquet file per ticker holding split
   (`split_from`, `split_to`) and cash-dividend records.
 
-Neither store is rewritten when an action is discovered: reconciliation
+No store is rewritten when an action is discovered: reconciliation
 only *adds or replaces* individual records, so a partial upstream
 response can never destroy cached history. The adjusted view is rebuilt
 on each request:
@@ -422,6 +560,9 @@ on each request:
   `split_adjusted_cash_amount`; `P_prev` is the previous close in
   split-adjusted basis. Each dividend is sized independently, so the
   adjusted series stays consistent with the true total return.
+
+Intraday bars follow the same rules: they are stored raw and adjusted
+on read, the same way the daily ones are.
 
 The series is anchored at the **_issuer's last bar_**, not at the end of the
 requested window, so a bar's price is a function of the data and not of the
@@ -457,6 +598,9 @@ that holds its end date, and the response says so:
 segment, so the bars of the other segments are withheld: they are a
 different security, and serving them together would make the seam look
 like a market move that never happened.
+
+A segment's `bars` is a count of **daily** bars: the segments come from
+the daily cache, so an intraday request reports the same daily counts.
 
 A gap inside the cached history — two disjoint spans rather than one
 continuous range — is checked with the upstream, which is asked for the
