@@ -6,6 +6,8 @@ from app.clients.longbridge import LongbridgeError
 from app.clients.polygon import PolygonError
 from app.config.settings import Settings, get_settings
 from app.logging_setup import client
+from app.services.intervals import Interval
+from app.services.intraday_bars_service import IntradayBarsService
 from app.services.market_data_service import MarketDataService
 
 from app.api.schemas import (
@@ -21,6 +23,7 @@ log = client()
 
 _settings = get_settings()
 _service = MarketDataService(_settings)
+_intraday_service = IntradayBarsService(_settings, daily=_service)
 
 
 def _normalise_symbols(symbols: list[str]) -> list[str]:
@@ -46,8 +49,12 @@ def _error_status(exc: Exception) -> int:
 
 
 async def aclose() -> None:
-    """Release the upstream connections held by this module's service."""
-    await _service.aclose()
+    """Release the upstream connections held by this module's services."""
+    for service in (_service, _intraday_service):
+        try:
+            await service.aclose()
+        except Exception as e:  # noqa: BLE001 — shutdown must not raise
+            log.error("Closing the upstream client failed: %s", e)
 
 
 @router.get("/market-data/{ticker}", response_model=BarsResponseOut)
@@ -59,6 +66,13 @@ async def get_market_data(
     to: date | None = Query(
         None, description="End date inclusive (YYYY-MM-DD). Defaults to today."
     ),
+    interval: Interval = Query(
+        Interval.DAY,
+        description=(
+            "Bar interval: '1d' (daily), or '1m' / '5m' / '15m' / '30m' "
+            "for intraday bars."
+        ),
+    ),
 ):
     if to is None:
         # "Today" is the US/Eastern calendar date, matching every other
@@ -66,11 +80,19 @@ async def get_market_data(
         to = Settings.now_ny_date()
 
     try:
-        result = await _service.get_bars(
-            ticker=ticker,
-            start=from_,
-            end=to,
-        )
+        if interval is Interval.DAY:
+            result = await _service.get_bars(
+                ticker=ticker,
+                start=from_,
+                end=to,
+            )
+        else:
+            result = await _intraday_service.get_bars(
+                ticker=ticker,
+                start=from_,
+                end=to,
+                interval=interval,
+            )
         return build_bars_response(result)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -105,7 +127,12 @@ async def get_market_data_batch(payload: BatchBarsRequestIn):
         raise HTTPException(status_code=400, detail="No valid symbols supplied")
 
     log.info("Batch request for %d symbol(s)", len(symbols))
-    outcome = await _service.get_bars_batch(symbols, from_, to)
+    if payload.interval is Interval.DAY:
+        outcome = await _service.get_bars_batch(symbols, from_, to)
+    else:
+        outcome = await _intraday_service.get_bars_batch(
+            symbols, from_, to, payload.interval
+        )
 
     errors = []
     for item in outcome["errors"]:

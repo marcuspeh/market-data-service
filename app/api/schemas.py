@@ -31,6 +31,8 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
+from app.services.intervals import Interval
+
 
 def _date_to_rfc3339(d: _date) -> str:
     """Serialize a calendar ``date`` as a UTC midnight RFC3339 timestamp.
@@ -138,6 +140,13 @@ class BarsResponseOut(BaseModel):
             "segment, so the bars of the other segments are withheld."
         ),
     )
+    interval: str = Field(
+        default="1d",
+        description=(
+            "The bar interval served, e.g. '1d' or '5m'. '1d' when the "
+            "payload does not name one."
+        ),
+    )
 
     model_config = {"populate_by_name": True}
 
@@ -163,6 +172,7 @@ def build_bars_response(payload: dict) -> BarsResponseOut:
             SegmentOut.from_segment(served) if served is not None else None
         ),
         truncated=bool(payload.get("truncated", False)),
+        interval=str(payload.get("interval", "1d")),
     )
 
 
@@ -184,6 +194,13 @@ class BatchBarsRequestIn(BaseModel):
     to: _date | None = Field(
         None,
         description="End date inclusive (YYYY-MM-DD). Defaults to today.",
+    )
+    interval: Interval = Field(
+        Interval.DAY,
+        description=(
+            "Bar interval: '1d' (daily), or '1m' / '5m' / '15m' / '30m' "
+            "for intraday bars."
+        ),
     )
 
     model_config = {"populate_by_name": True}

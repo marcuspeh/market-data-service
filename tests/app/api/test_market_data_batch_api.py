@@ -14,9 +14,10 @@ from fastapi import FastAPI
 from app.api import market_data as market_data_api
 from app.api.market_data import router
 from app.clients.polygon import PolygonError
+from app.services.intervals import Interval
 
 
-def _bars_payload(ticker: str, start: date, end: date) -> dict:
+def _bars_payload(ticker: str, start: date, end: date, **extra) -> dict:
     return {
         "ticker": ticker,
         "from": start,
@@ -36,6 +37,7 @@ def _bars_payload(ticker: str, start: date, end: date) -> dict:
                 "source": "cache",
             }
         ],
+        **extra,
     }
 
 
@@ -61,10 +63,38 @@ class FakeService:
         return {"results": results, "errors": errors}
 
 
+class FakeIntradayService:
+    """Records the intraday batch calls and replays a canned outcome."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[list[str], date, date, Interval]] = []
+
+    async def get_bars_batch(
+        self,
+        tickers: list[str],
+        start: date,
+        end: date,
+        interval: Interval,
+    ) -> dict:
+        self.calls.append((list(tickers), start, end, interval))
+        results = []
+        errors = []
+        for ticker in tickers:
+            results.append(_bars_payload(ticker, start, end, interval=str(interval)))
+        return {"results": results, "errors": errors}
+
+
 @pytest.fixture
 def service(monkeypatch: pytest.MonkeyPatch) -> FakeService:
     fake = FakeService()
     monkeypatch.setattr(market_data_api, "_service", fake)
+    return fake
+
+
+@pytest.fixture
+def intraday_service(monkeypatch: pytest.MonkeyPatch) -> FakeIntradayService:
+    fake = FakeIntradayService()
+    monkeypatch.setattr(market_data_api, "_intraday_service", fake)
     return fake
 
 
@@ -176,3 +206,66 @@ async def test_batch_rejects_a_missing_window(client: httpx.AsyncClient):
     response = await client.post("/market-data/batch", json={"symbols": ["AAPL"]})
 
     assert response.status_code == 422
+
+
+async def test_batch_without_an_interval_uses_the_daily_service(
+    client: httpx.AsyncClient,
+    service: FakeService,
+    intraday_service: FakeIntradayService,
+):
+    response = await client.post(
+        "/market-data/batch",
+        json={"symbols": ["AAPL"], "from": "2026-11-01", "to": "2026-11-13"},
+    )
+
+    assert response.status_code == 200
+    assert len(service.calls) == 1
+    assert intraday_service.calls == []
+    _symbols, start, end = service.calls[0]
+    assert start == date(2026, 11, 1)
+    assert end == date(2026, 11, 13)
+
+
+async def test_batch_intraday_interval_uses_the_intraday_service(
+    client: httpx.AsyncClient,
+    service: FakeService,
+    intraday_service: FakeIntradayService,
+):
+    response = await client.post(
+        "/market-data/batch",
+        json={
+            "symbols": ["AAPL", "MSFT"],
+            "from": "2026-11-01",
+            "to": "2026-11-13",
+            "interval": "5m",
+        },
+    )
+
+    assert response.status_code == 200
+    assert service.calls == []
+    assert len(intraday_service.calls) == 1
+    symbols, start, end, interval = intraday_service.calls[0]
+    assert symbols == ["AAPL", "MSFT"]
+    assert start == date(2026, 11, 1)
+    assert end == date(2026, 11, 13)
+    assert interval is Interval.MIN_5
+
+
+async def test_batch_rejects_an_unknown_interval(
+    client: httpx.AsyncClient,
+    service: FakeService,
+    intraday_service: FakeIntradayService,
+):
+    response = await client.post(
+        "/market-data/batch",
+        json={
+            "symbols": ["AAPL"],
+            "from": "2026-11-01",
+            "to": "2026-11-13",
+            "interval": "2h",
+        },
+    )
+
+    assert response.status_code == 422
+    assert service.calls == []
+    assert intraday_service.calls == []
