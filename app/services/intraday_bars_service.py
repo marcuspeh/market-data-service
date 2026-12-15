@@ -239,6 +239,7 @@ class IntradayBarsService:
         work before any of it is done.
         """
         limit = self._settings.intraday_max_bars
+        now = ny_now()
         total = 0
         for session in self._calendar.sessions_in_range(start, min(end, today)):
             times = self._calendar.session_times(session)
@@ -246,7 +247,12 @@ class IntradayBarsService:
                 continue
             open_ms = int(times[0].timestamp() * 1000)
             close_ms = int(times[1].timestamp() * 1000)
-            total += session_bar_count(interval, open_ms, close_ms)
+            bars = session_bar_count(interval, open_ms, close_ms)
+            if session == today:
+                # Today's session only holds the bars elapsed so far.
+                elapsed_ms = int((now - times[0]).total_seconds() * 1000)
+                bars = min(bars, max(0, elapsed_ms // interval.duration_ms))
+            total += bars
 
         if total > limit:
             raise ValueError(
@@ -392,20 +398,25 @@ class IntradayBarsService:
         open_ms = int(open_dt.timestamp() * 1000)
         close_ms = int(close_dt.timestamp() * 1000)
         elapsed_ms = int((now - open_dt).total_seconds() * 1000)
-        count = elapsed_ms // interval.duration_ms
+        session_bars = session_bar_count(interval, open_ms, close_ms)
         count = min(
-            count,
-            session_bar_count(interval, open_ms, close_ms),
+            elapsed_ms // interval.duration_ms,
+            session_bars,
             MAX_LONGBRIDGE_CANDLES,
         )
         if count <= 0:
             return []
 
+        # Longbridge's candle list ends with the bar still forming, so ask
+        # for one extra: otherwise the forming bar takes a slot and the
+        # first completed bar of the session is left out.
+        requested = min(count + 1, session_bars, MAX_LONGBRIDGE_CANDLES)
+
         log.info(
             "Fetching today's %s bars for %s from Longbridge", interval, ticker
         )
         candles = await self._longbridge.fetch_session_bars(
-            ticker, interval, count
+            ticker, interval, requested
         )
 
         rows: list[dict[str, Any]] = []

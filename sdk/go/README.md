@@ -5,7 +5,7 @@ exposed by the FastAPI app:
 
 - `GET /constituents?etf={ETF}&date={YYYY-MM-DD}`
 - `GET /constituents?etf={ETF}&from={YYYY-MM-DD}&to={YYYY-MM-DD}`
-- `GET /market-data/{ticker}?from={YYYY-MM-DD}&to={YYYY-MM-DD}`
+- `GET /market-data/{ticker}?from={YYYY-MM-DD}&to={YYYY-MM-DD}&interval={1d|1m|5m|15m|30m}`
 - `POST /market-data/batch`
 - `GET /market-calendar?date={YYYY-MM-DD}`
 
@@ -72,6 +72,18 @@ func main() {
 		log.Printf("%s %s close=%.2f source=%s", b.Ticker, day, b.Close, b.Source)
 	}
 
+	// Intraday bars use GetBarsWithInterval (and GetBarsBatchWithInterval
+	// for batches). The interval is "1d", "1m", "5m", "15m" or "30m".
+	intraday, err := client.GetBarsWithInterval(ctx, "AAPL",
+		time.Date(2026, 8, 10, 0, 0, 0, 0, time.UTC),
+		time.Date(2026, 8, 10, 0, 0, 0, 0, time.UTC),
+		"5m",
+	)
+	if err != nil {
+		log.Fatal(err)
+	}
+	log.Printf("%s 5m bars: %d", intraday.Ticker, len(intraday.Bars))
+
 	// Many symbols in one request — one HTTP call instead of one per symbol.
 	batch, err := client.GetBarsBatch(ctx, []string{"AAPL", "MSFT"},
 		time.Date(2026, 8, 10, 0, 0, 0, 0, time.UTC),
@@ -109,6 +121,9 @@ matters on the wire.
 `GetBars(ctx, ticker, from, to.Time)` — pass the zero `time.Time{}` for
 `to` to omit the upper bound and let the proxy default to today (NY).
 `GetBarsBatch` takes the same window for a list of symbols.
+`GetBarsWithInterval` and `GetBarsBatchWithInterval` take the same
+arguments plus an `interval` string; the original methods always send
+no interval, so the proxy serves daily bars.
 
 Response dates come back as **strings**, not `time.Time`: the proxy
 emits RFC3339, but the SDK leaves them as-is so the exact wire value is
@@ -133,6 +148,7 @@ type BarsResponse struct {
 	Segments       []Segment
 	ServedSegment  *Segment
 	Truncated      bool
+	Interval       string // "1d", "1m", "5m", "15m", "30m"
 }
 
 type Segment struct {

@@ -326,10 +326,13 @@ curl 'http://localhost:3556/market-data/AAPL?from=2026-08-10&to=2026-08-10&inter
   limit hit, network error). Historical bars from the cache are
   unaffected; you'll get them but the response for today's bar will
   be missing.
-- `backfilled_bars` reports how many **new** bars were persisted to the
-  cache during this request — bars that were not already cached, not
-  bars that were fetched. A request that finds the cache warm reports
-  `0`.
+- `backfilled_bars` reports how many **new** bars of the requested
+  interval were persisted to the cache during this request — bars that
+  were not already cached, not bars that were fetched. An intraday
+  request also backfills a short lookback before the window to size
+  adjustments, and those bars are counted too; daily bars fetched to
+  resolve symbol eras are not. A request that finds the cache warm
+  reports `0`.
 - `segments` lists the issuers' runs of bars the requested window
   reaches into, `served_segment` is the one the bars belong to, and
   `truncated` is `true` when the window reaches into more than one

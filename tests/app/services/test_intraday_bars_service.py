@@ -291,6 +291,23 @@ class TestCap:
         assert result["bars"]
         assert len(result["bars"]) == len(sessions) * 390
 
+    async def test_today_counts_only_the_elapsed_bars(
+        self,
+        service: IntradayBarsService,
+        fake_settings: FakeSettings,
+        calendar: MarketCalendar,
+    ):
+        """A mid-session today has not produced its full session of bars yet."""
+        start = TODAY - timedelta(days=5)
+        sessions = calendar.sessions_in_range(start, TODAY)
+        complete_sessions = len(sessions) - 1
+        # NOW is 12:00 ET, 150 minutes after the open: 150 one-minute bars.
+        fake_settings.intraday_max_bars = complete_sessions * 390 + 150
+
+        result = await service.get_bars("AAPL", start, TODAY, Interval.MIN_1)
+
+        assert len(result["bars"]) == complete_sessions * 390
+
 
 class TestBackfill:
     async def test_a_cold_cache_is_fetched_and_persisted(
@@ -620,9 +637,10 @@ class TestLiveBars:
         live = [b for b in result["bars"] if b["source"] == "longbridge"]
         assert len(live) == 2
         assert all(b["date"] == TODAY for b in live)
-        # 12:00 is 150 minutes into the session: 30 five-minute bars.
+        # 12:00 is 150 minutes into the session: 30 completed five-minute
+        # bars, plus one extra for the forming candle.
         intraday_longbridge.fetch_session_bars.assert_awaited_once_with(
-            "AAPL", Interval.MIN_5, 30
+            "AAPL", Interval.MIN_5, 31
         )
         # Today is never persisted.
         assert store.cached_sessions("AAPL", Interval.MIN_5, TODAY, TODAY) == []

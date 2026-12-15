@@ -579,7 +579,7 @@ class TestSessionBarsCandles:
 
 
 class TestSessionBarsCache:
-    """The intraday cache is keyed by ticker, interval and session date."""
+    """The intraday cache is keyed by ticker, interval, session date and count."""
 
     async def test_second_call_within_ttl_is_served_from_cache(
         self, fake_settings: FakeSettings
@@ -605,6 +605,19 @@ class TestSessionBarsCache:
 
         await client.fetch_session_bars("AAPL", Interval.MIN_1, 10)
         await client.fetch_session_bars("AAPL", Interval.MIN_5, 10)
+
+        assert client._ctx.candlesticks.call_count == 2
+
+    async def test_a_different_count_is_a_different_entry(
+        self, fake_settings: FakeSettings
+    ):
+        client = _make_client(fake_settings, ttl=60.0)
+        client._ctx.candlesticks.return_value = [
+            _candle(datetime(2026, 11, 5, 10, 5))
+        ]
+
+        await client.fetch_session_bars("AAPL", Interval.MIN_5, 10)
+        await client.fetch_session_bars("AAPL", Interval.MIN_5, 11)
 
         assert client._ctx.candlesticks.call_count == 2
 
@@ -650,4 +663,5 @@ class TestSessionBarsCache:
             "AAPL",
             Interval.MIN_5,
             LongbridgeClient._today_ny(),
+            10,
         ) in client._cache

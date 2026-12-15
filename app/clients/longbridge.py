@@ -127,6 +127,10 @@ class LongbridgeClient:
                 self._inflight.pop(key, None)
                 if not future.done():
                     future.set_exception(e)
+                    # Mark the exception retrieved: with no follower
+                    # awaiting the future, asyncio would otherwise log
+                    # "Future exception was never retrieved".
+                    future.exception()
             raise
         else:
             with self._lock:
@@ -153,7 +157,9 @@ class LongbridgeClient:
         intraday upstreams can be handled identically.  ``count`` is capped at
         the 1000 candles Longbridge returns per request.
         """
-        key = (ticker.upper(), interval, self._today_ny())
+        # The response is limited to ``count`` candles, so a cached list
+        # from a smaller request must not satisfy a larger one.
+        key = (ticker.upper(), interval, self._today_ny(), min(count, 1000))
         return await self._cached(
             key,
             lambda: self._fetch_session_bars_uncached(ticker, interval, count),
