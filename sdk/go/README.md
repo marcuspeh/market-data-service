@@ -209,6 +209,12 @@ step.
 instants — use `StartDateOnly()` and `EndDateOnly()` for the calendar
 days the run covers.
 
+## Compression
+
+The client uses Go's default HTTP transport, which sends
+`Accept-Encoding: gzip` and transparently decodes compressed responses.
+No configuration is needed.
+
 ## Error handling
 
 All methods return a plain `error`. The most common cases:

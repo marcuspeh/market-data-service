@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gzip
 import json
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
@@ -45,6 +46,37 @@ async def test_get_constituents_returns_typed_snapshot() -> None:
     assert snapshot.constituents == ["NVDA", "AAPL", "MSFT"]
     assert snapshot.source == "parquet"
     assert seen["url"] == "http://localhost:3556/constituents?etf=SPY&date=2026-08-12"
+
+
+@pytest.mark.asyncio
+async def test_gzip_encoded_response_is_decoded() -> None:
+    seen: dict[str, Any] = {}
+    payload = {
+        "symbol": "SPY",
+        "date": "2026-08-12",
+        "source": "parquet",
+        "constituents": ["NVDA", "AAPL"],
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["accept_encoding"] = request.headers.get("accept-encoding", "")
+        return httpx.Response(
+            200,
+            content=gzip.compress(json.dumps(payload).encode()),
+            headers={
+                "content-type": "application/json",
+                "content-encoding": "gzip",
+            },
+        )
+
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(transport=transport) as http:
+        client = MarketDataClient(http_client=http)
+        snapshot = await client.get_constituents("SPY", date(2026, 8, 12))
+
+    assert "gzip" in seen["accept_encoding"]
+    assert snapshot.symbol == "SPY"
+    assert snapshot.constituents == ["NVDA", "AAPL"]
 
 
 @pytest.mark.asyncio

@@ -1,11 +1,14 @@
 package marketdata
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"testing"
 	"time"
 )
@@ -121,6 +124,44 @@ func TestGetConstituentsRangeDecodesSnapshotsAndSendsRangeParams(t *testing.T) {
 	}
 	if got, want := resp.Snapshots[1].Constituents, []string{"NVDA", "MSFT"}; len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
 		t.Errorf("Snapshots[1].Constituents = %v, want %v", got, want)
+	}
+}
+
+func TestGetBarsDecodesGzippedResponse(t *testing.T) {
+	var gotAcceptEncoding string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAcceptEncoding = r.Header.Get("Accept-Encoding")
+
+		var buf bytes.Buffer
+		zw := gzip.NewWriter(&buf)
+		if _, err := zw.Write([]byte(singleEraBody)); err != nil {
+			t.Fatalf("gzip write: %v", err)
+		}
+		if err := zw.Close(); err != nil {
+			t.Fatalf("gzip close: %v", err)
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Content-Encoding", "gzip")
+		_, _ = w.Write(buf.Bytes())
+	}))
+	defer srv.Close()
+
+	client := NewClient(srv.URL)
+	got, err := client.GetBars(
+		context.Background(),
+		"AAPL",
+		time.Date(2026, 3, 2, 0, 0, 0, 0, time.UTC),
+		time.Date(2026, 3, 2, 0, 0, 0, 0, time.UTC),
+	)
+	if err != nil {
+		t.Fatalf("GetBars: %v", err)
+	}
+	if !strings.Contains(gotAcceptEncoding, "gzip") {
+		t.Fatalf("expected client to advertise gzip, got %q", gotAcceptEncoding)
+	}
+	if got.Ticker != "AAPL" {
+		t.Fatalf("ticker = %q, want AAPL", got.Ticker)
 	}
 }
 

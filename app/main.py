@@ -1,6 +1,7 @@
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
+from starlette.middleware.gzip import GZipMiddleware
 
 from app.api.constituents import router as constituents_router
 from app.api.market_calendar import router as market_calendar_router
@@ -78,8 +79,12 @@ async def _close_scheduler(scheduler) -> None:
 
 
 app = FastAPI(title="Market Data Service", lifespan=lifespan)
-# Correlation id is added last so it wraps the access-log middleware and
-# the generated id is already bound when the request/response logs fire.
+# GZip sits innermost so it still sees the route's Content-Length and can
+# honor its minimum_size threshold (the BaseHTTPMiddleware layers above
+# turn the response into a stream without one).
+app.add_middleware(GZipMiddleware)
+# Correlation id wraps the access-log middleware so the generated id is
+# already bound when the request/response logs fire.
 app.add_middleware(AccessLogMiddleware)
 app.add_middleware(CorrelationIdMiddleware)
 app.include_router(constituents_router)

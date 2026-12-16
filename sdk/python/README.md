@@ -77,6 +77,11 @@ asyncio.run(main())
 A synchronous wrapper, `SyncMarketDataClient`, is also exported for
 non-async callers.
 
+## Compression
+
+The client sends `Accept-Encoding: gzip` by default and transparently
+decodes compressed responses via `httpx`. No configuration is needed.
+
 ## Errors
 
 - `ConstituentsNotFoundError` — no snapshot for `(etf, date)` (HTTP 404).
