@@ -4,6 +4,7 @@ Async-first client for the `market-data-service` proxy. Mirrors the
 routers exposed by the FastAPI app:
 
 - `GET /constituents?etf={ETF}&date={YYYY-MM-DD}`
+- `GET /constituents?etf={ETF}&from={YYYY-MM-DD}&to={YYYY-MM-DD}`
 - `GET /market-data/{ticker}?from={YYYY-MM-DD}&to={YYYY-MM-DD}`
 - `POST /market-data/batch`
 - `GET /market-calendar?date={YYYY-MM-DD}`
@@ -41,6 +42,12 @@ async def main():
         snapshot = await client.get_constituents("SPY", date(2026, 8, 12))
         print(snapshot.symbol, snapshot.constituents[:5])
 
+        history = await client.get_constituents_range(
+            "SPY", from_=date(2026, 8, 10), to=date(2026, 8, 12)
+        )
+        for snap in history.snapshots:
+            print(snap.date, len(snap.constituents))
+
         bars = await client.get_bars(
             "AAPL",
             from_=date(2026, 8, 10),
@@ -73,6 +80,8 @@ non-async callers.
 ## Errors
 
 - `ConstituentsNotFoundError` — no snapshot for `(etf, date)` (HTTP 404).
+- `ConstituentsRangeNotFoundError` — no snapshots anywhere in the requested
+  range (HTTP 404). Dates missing inside a range are simply omitted.
 - `MarketDataServiceError` — network failure, non-2xx response, malformed body.
 
 ## Run the tests

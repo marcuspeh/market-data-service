@@ -2,6 +2,7 @@
 
 from .client import (
     ConstituentsNotFoundError,
+    ConstituentsRangeNotFoundError,
     MarketDataClient,
     MarketDataServiceError,
     SyncMarketDataClient,
@@ -11,6 +12,8 @@ from .models import (
     Bar,
     BarsResponse,
     BatchBarsResponse,
+    ConstituentSnapshot,
+    ConstituentsRangeResponse,
     ConstituentsResponse,
     MarketCalendarResponse,
     Segment,
@@ -21,7 +24,10 @@ __all__ = [
     "Bar",
     "BarsResponse",
     "BatchBarsResponse",
+    "ConstituentSnapshot",
     "ConstituentsNotFoundError",
+    "ConstituentsRangeNotFoundError",
+    "ConstituentsRangeResponse",
     "ConstituentsResponse",
     "MarketCalendarResponse",
     "MarketDataClient",

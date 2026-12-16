@@ -11,6 +11,7 @@ import pytest
 
 from market_data_service_sdk import (
     ConstituentsNotFoundError,
+    ConstituentsRangeNotFoundError,
     MarketDataClient,
     MarketDataServiceError,
     SyncMarketDataClient,
@@ -87,6 +88,157 @@ async def test_get_constituents_500_raises_service_error() -> None:
         client = MarketDataClient(http_client=http)
         with pytest.raises(MarketDataServiceError):
             await client.get_constituents("SPY", date(2026, 8, 12))
+
+
+@pytest.mark.asyncio
+async def test_get_constituents_range_returns_typed_snapshots() -> None:
+    seen: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["url"] = str(request.url)
+        return httpx.Response(
+            200,
+            json={
+                "symbol": "SPY",
+                "from": "2026-08-10",
+                "to": "2026-08-12",
+                "source": "parquet",
+                "snapshots": [
+                    {
+                        "date": "2026-08-10",
+                        "constituents": ["NVDA", "AAPL"],
+                    },
+                    {
+                        "date": "2026-08-12",
+                        "constituents": ["NVDA", "MSFT"],
+                    },
+                ],
+            },
+        )
+
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(transport=transport) as http:
+        client = MarketDataClient(http_client=http)
+        result = await client.get_constituents_range(
+            "SPY", from_=date(2026, 8, 10), to=date(2026, 8, 12)
+        )
+
+    assert result.symbol == "SPY"
+    assert result.from_ == date(2026, 8, 10)
+    assert result.to == date(2026, 8, 12)
+    assert result.source == "parquet"
+    assert result.snapshots[0].date == date(2026, 8, 10)
+    assert result.snapshots[0].constituents == ["NVDA", "AAPL"]
+    assert result.snapshots[1].constituents == ["NVDA", "MSFT"]
+    assert (
+        seen["url"]
+        == "http://localhost:3556/constituents?etf=SPY&from=2026-08-10&to=2026-08-12"
+    )
+
+
+@pytest.mark.asyncio
+async def test_get_constituents_range_omits_to_when_not_given() -> None:
+    seen: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["url"] = str(request.url)
+        return httpx.Response(
+            200,
+            json={
+                "symbol": "SPY",
+                "from": "2026-08-10",
+                "to": "2026-08-31",
+                "source": "parquet",
+                "snapshots": [],
+            },
+        )
+
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(transport=transport) as http:
+        client = MarketDataClient(http_client=http)
+        await client.get_constituents_range("SPY", date(2026, 8, 10))
+
+    assert (
+        seen["url"]
+        == "http://localhost:3556/constituents?etf=SPY&from=2026-08-10"
+    )
+
+
+@pytest.mark.asyncio
+async def test_get_constituents_range_inverted_raises_value_error() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("request should not be sent")
+
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(transport=transport) as http:
+        client = MarketDataClient(http_client=http)
+        with pytest.raises(ValueError, match="on or after"):
+            await client.get_constituents_range(
+                "SPY", date(2026, 8, 12), date(2026, 8, 10)
+            )
+
+
+def test_sync_client_get_constituents_range_inverted_raises_value_error() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("request should not be sent")
+
+    transport = httpx.MockTransport(handler)
+    with httpx.Client(transport=transport) as http:
+        client = SyncMarketDataClient(http_client=http)
+        with pytest.raises(ValueError, match="on or after"):
+            client.get_constituents_range(
+                "SPY", date(2026, 8, 12), date(2026, 8, 10)
+            )
+
+
+@pytest.mark.asyncio
+async def test_get_constituents_range_404_raises_range_not_found() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(404, json={"detail": "nope"})
+
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(transport=transport) as http:
+        client = MarketDataClient(http_client=http)
+        with pytest.raises(ConstituentsRangeNotFoundError) as exc:
+            await client.get_constituents_range(
+                "SPY", date(2026, 8, 10), date(2026, 8, 12)
+            )
+
+    assert exc.value.symbol == "SPY"
+    assert exc.value.from_ == date(2026, 8, 10)
+    assert exc.value.to == date(2026, 8, 12)
+
+
+def test_sync_client_get_constituents_range() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "symbol": "SPY",
+                "from": "2026-08-10",
+                "to": "2026-08-12",
+                "source": "parquet",
+                "snapshots": [
+                    {
+                        "date": "2026-08-12",
+                        "constituents": ["NVDA"],
+                    }
+                ],
+            },
+        )
+
+    transport = httpx.MockTransport(handler)
+    with httpx.Client(transport=transport) as http:
+        client = SyncMarketDataClient(http_client=http)
+        result = client.get_constituents_range(
+            "SPY", date(2026, 8, 10), date(2026, 8, 12)
+        )
+
+    assert result.symbol == "SPY"
+    assert result.from_ == date(2026, 8, 10)
+    assert result.to == date(2026, 8, 12)
+    assert result.snapshots[0].date == date(2026, 8, 12)
+    assert result.snapshots[0].constituents == ["NVDA"]
 
 
 @pytest.mark.asyncio

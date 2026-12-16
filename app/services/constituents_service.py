@@ -31,7 +31,7 @@ class UnsupportedSymbolError(ValueError):
         )
 
 
-class SnapshotNotFoundError(KeyError):
+class SnapshotNotFoundError(Exception):
     """Raised when no snapshot exists for the requested (symbol, date)."""
 
     def __init__(self, symbol: str, snapshot_date: date) -> None:
@@ -39,6 +39,18 @@ class SnapshotNotFoundError(KeyError):
         self.snapshot_date = snapshot_date
         super().__init__(
             f"No constituents snapshot for {symbol} on {snapshot_date}"
+        )
+
+
+class SnapshotRangeNotFoundError(Exception):
+    """Raised when no snapshot exists for the requested (symbol, from..to)."""
+
+    def __init__(self, symbol: str, start: date, end: date) -> None:
+        self.symbol = symbol
+        self.start = start
+        self.end = end
+        super().__init__(
+            f"No constituents snapshot for {symbol} between {start} and {end}"
         )
 
 
@@ -70,6 +82,39 @@ class ConstituentsService:
             "date": snapshot_date.isoformat(),
             "constituents": tickers,
             "source": "parquet",
+        }
+
+    def get_constituents_range(
+        self, symbol: str, start: date, end: date
+    ) -> dict[str, Any]:
+        """Return the snapshots stored in the closed ``[start, end]``
+        window. Dates with no stored snapshot are omitted; raises
+        :class:`SnapshotRangeNotFoundError` when the window has no
+        snapshots at all."""
+        symbol = symbol.upper()
+        if symbol not in self.SUPPORTED_SYMBOLS:
+            raise UnsupportedSymbolError(symbol, self.SUPPORTED_SYMBOLS)
+        if end < start:
+            raise ValueError("'to' must be on or after 'from'")
+
+        by_date = self._store.read_range(symbol, start, end)
+        if not by_date:
+            raise SnapshotRangeNotFoundError(symbol, start, end)
+
+        snapshots = [
+            {"date": d.isoformat(), "constituents": by_date[d]}
+            for d in sorted(by_date)
+        ]
+        log.info(
+            "Returning %d snapshots for %s between %s and %s",
+            len(snapshots), symbol, start, end,
+        )
+        return {
+            "symbol": symbol,
+            "from": start.isoformat(),
+            "to": end.isoformat(),
+            "source": "parquet",
+            "snapshots": snapshots,
         }
 
     async def refresh_symbol(self, symbol: str, snapshot_date: date) -> int:

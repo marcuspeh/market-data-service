@@ -22,6 +22,29 @@ class ConstituentsResponse:
 
 
 @dataclass
+class ConstituentSnapshot:
+    """One snapshot's holdings inside a requested date range."""
+
+    date: _date
+    constituents: list[str]
+
+
+@dataclass
+class ConstituentsRangeResponse:
+    """Snapshots of an ETF's holdings across a closed date range.
+
+    Dates with no stored snapshot in the range are omitted from
+    ``snapshots``.
+    """
+
+    symbol: str
+    from_: _date
+    to: _date
+    snapshots: list[ConstituentSnapshot]
+    source: str
+
+
+@dataclass
 class Bar:
     """One OHLCV bar for a ticker.
 

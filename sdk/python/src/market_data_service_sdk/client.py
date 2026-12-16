@@ -12,6 +12,8 @@ from .models import (
     Bar,
     BarsResponse,
     BatchBarsResponse,
+    ConstituentSnapshot,
+    ConstituentsRangeResponse,
     ConstituentsResponse,
     MarketCalendarResponse,
     Segment,
@@ -32,6 +34,20 @@ class ConstituentsNotFoundError(MarketDataServiceError):
         )
         self.symbol = symbol
         self.snapshot_date = snapshot_date
+
+
+class ConstituentsRangeNotFoundError(MarketDataServiceError):
+    """Raised when the proxy reports no snapshots in the requested range."""
+
+    def __init__(self, symbol: str, from_: date, to: Optional[date]) -> None:
+        end = to.isoformat() if to is not None else "today"
+        super().__init__(
+            f"no constituents snapshots for {symbol} between "
+            f"{from_.isoformat()} and {end}"
+        )
+        self.symbol = symbol
+        self.from_ = from_
+        self.to = to
 
 
 class UnsupportedSymbolError(MarketDataServiceError):
@@ -99,6 +115,24 @@ def _build_segment(payload: dict) -> Segment:
         start=_parse_date(payload["start"]),
         end=_parse_date(payload["end"]),
         bars=int(payload.get("bars", 0)),
+    )
+
+
+def _build_constituents_range_response(
+    payload: dict,
+) -> ConstituentsRangeResponse:
+    return ConstituentsRangeResponse(
+        symbol=str(payload["symbol"]),
+        from_=_parse_date(payload["from"]),
+        to=_parse_date(payload["to"]),
+        snapshots=[
+            ConstituentSnapshot(
+                date=_parse_date(s["date"]),
+                constituents=list(s["constituents"]),
+            )
+            for s in payload.get("snapshots", [])
+        ],
+        source=str(payload.get("source", "")),
     )
 
 
@@ -212,6 +246,37 @@ class MarketDataClient(_BaseClient):
             source=str(payload.get("source", "")),
         )
 
+    async def get_constituents_range(
+        self,
+        symbol: str,
+        from_: date,
+        to: Optional[date] = None,
+    ) -> ConstituentsRangeResponse:
+        if to is not None and to < from_:
+            raise ValueError("'to' must be on or after 'from'")
+        symbol = symbol.upper()
+        url = f"{self._base_url}/constituents"
+        params = {"etf": symbol, "from": from_.isoformat()}
+        if to is not None:
+            params["to"] = to.isoformat()
+
+        response = await self._http.get(url, params=params)
+
+        if response.status_code == 404:
+            raise ConstituentsRangeNotFoundError(symbol, from_, to)
+        if response.status_code == 400:
+            detail = ""
+            try:
+                body = response.json()
+                if isinstance(body, dict):
+                    detail = str(body.get("detail", ""))
+            except Exception:
+                detail = response.text
+            raise UnsupportedSymbolError(symbol, detail or "unsupported symbol")
+        self._raise_for_status(response, url)
+
+        return _build_constituents_range_response(response.json())
+
     async def get_bars(
         self,
         ticker: str,
@@ -317,6 +382,37 @@ class SyncMarketDataClient(_BaseClient):
             constituents=list(payload["constituents"]),
             source=str(payload.get("source", "")),
         )
+
+    def get_constituents_range(
+        self,
+        symbol: str,
+        from_: date,
+        to: Optional[date] = None,
+    ) -> ConstituentsRangeResponse:
+        if to is not None and to < from_:
+            raise ValueError("'to' must be on or after 'from'")
+        symbol = symbol.upper()
+        url = f"{self._base_url}/constituents"
+        params = {"etf": symbol, "from": from_.isoformat()}
+        if to is not None:
+            params["to"] = to.isoformat()
+
+        response = self._http.get(url, params=params)
+
+        if response.status_code == 404:
+            raise ConstituentsRangeNotFoundError(symbol, from_, to)
+        if response.status_code == 400:
+            detail = ""
+            try:
+                body = response.json()
+                if isinstance(body, dict):
+                    detail = str(body.get("detail", ""))
+            except Exception:
+                detail = response.text
+            raise UnsupportedSymbolError(symbol, detail or "unsupported symbol")
+        self._raise_for_status(response, url)
+
+        return _build_constituents_range_response(response.json())
 
     def get_bars(
         self,

@@ -9,6 +9,24 @@ type ConstituentResponse struct {
 	Source       string   `json:"source"`
 }
 
+// ConstituentSnapshot is one snapshot's holdings inside a requested
+// date range.
+type ConstituentSnapshot struct {
+	Date         string   `json:"date"`
+	Constituents []string `json:"constituents"`
+}
+
+// ConstituentRangeResponse matches the JSON shape returned by the
+// market-data-service `/constituents` endpoint for a `from`/`to` range.
+// Dates with no stored snapshot in the range are omitted from Snapshots.
+type ConstituentRangeResponse struct {
+	Symbol    string                `json:"symbol"`
+	From      string                `json:"from"`
+	To        string                `json:"to"`
+	Snapshots []ConstituentSnapshot `json:"snapshots"`
+	Source    string                `json:"source"`
+}
+
 // MarketCalendarResponse matches the JSON shape returned by the
 // market-data-service `/market-calendar` endpoint.
 //

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"testing"
 	"time"
 )
@@ -67,6 +68,84 @@ func serveBody(body string) http.Handler {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(body))
 	})
+}
+
+const constituentsRangeBody = `{
+  "symbol": "SPY",
+  "from": "2026-08-10",
+  "to": "2026-08-12",
+  "source": "parquet",
+  "snapshots": [
+    {"date": "2026-08-10", "constituents": ["NVDA", "AAPL"]},
+    {"date": "2026-08-12", "constituents": ["NVDA", "MSFT"]}
+  ]
+}`
+
+func TestGetConstituentsRangeDecodesSnapshotsAndSendsRangeParams(t *testing.T) {
+	var gotQuery url.Values
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotQuery = r.URL.Query()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(constituentsRangeBody))
+	}))
+	defer server.Close()
+
+	client := NewClient(server.URL)
+	resp, err := client.GetConstituentsRange(
+		context.Background(),
+		"SPY",
+		time.Date(2026, 8, 10, 0, 0, 0, 0, time.UTC),
+		time.Date(2026, 8, 12, 0, 0, 0, 0, time.UTC),
+	)
+	if err != nil {
+		t.Fatalf("GetConstituentsRange failed: %v", err)
+	}
+
+	if got, want := gotQuery.Get("etf"), "SPY"; got != want {
+		t.Errorf("etf = %q, want %q", got, want)
+	}
+	if got, want := gotQuery.Get("from"), "2026-08-10"; got != want {
+		t.Errorf("from = %q, want %q", got, want)
+	}
+	if got, want := gotQuery.Get("to"), "2026-08-12"; got != want {
+		t.Errorf("to = %q, want %q", got, want)
+	}
+	if resp.Symbol != "SPY" || resp.From != "2026-08-10" || resp.To != "2026-08-12" {
+		t.Errorf("response metadata = %+v", resp)
+	}
+	if len(resp.Snapshots) != 2 {
+		t.Fatalf("len(Snapshots) = %d, want 2", len(resp.Snapshots))
+	}
+	if got, want := resp.Snapshots[0].Date, "2026-08-10"; got != want {
+		t.Errorf("Snapshots[0].Date = %q, want %q", got, want)
+	}
+	if got, want := resp.Snapshots[1].Constituents, []string{"NVDA", "MSFT"}; len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
+		t.Errorf("Snapshots[1].Constituents = %v, want %v", got, want)
+	}
+}
+
+func TestGetConstituentsRangeOmitsZeroTo(t *testing.T) {
+	var gotQuery url.Values
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotQuery = r.URL.Query()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(constituentsRangeBody))
+	}))
+	defer server.Close()
+
+	client := NewClient(server.URL)
+	if _, err := client.GetConstituentsRange(
+		context.Background(),
+		"SPY",
+		time.Date(2026, 8, 10, 0, 0, 0, 0, time.UTC),
+		time.Time{},
+	); err != nil {
+		t.Fatalf("GetConstituentsRange failed: %v", err)
+	}
+
+	if got := gotQuery.Get("to"); got != "" {
+		t.Errorf("to = %q, want omitted", got)
+	}
 }
 
 func TestBarsResponseDecodesTheSymbolEraFields(t *testing.T) {

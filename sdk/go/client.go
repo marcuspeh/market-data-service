@@ -13,6 +13,7 @@ import (
 // Client is a thin HTTP client for the market-data-service proxy.
 // It mirrors the routers exposed by ../market-data-service/app/main.py:
 //   - GET /constituents?etf=SPY&date=YYYY-MM-DD
+//   - GET /constituents?etf=SPY&from=YYYY-MM-DD&to=YYYY-MM-DD
 //   - GET /market-data/{ticker}?from=YYYY-MM-DD&to=YYYY-MM-DD
 //   - POST /market-data/batch
 //   - GET /market-calendar?date=YYYY-MM-DD
@@ -69,6 +70,30 @@ func (c *Client) GetConstituents(ctx context.Context, symbol string, date time.T
 	}
 
 	var result ConstituentResponse
+	if err := c.do(ctx, req, &result); err != nil {
+		return nil, err
+	}
+	return &result, nil
+}
+
+// GetConstituentsRange returns the constituents snapshots for the given
+// ETF symbol across `from` (inclusive) to `to` (inclusive, defaults to
+// today on the proxy side when zero). Dates with no snapshot are omitted.
+func (c *Client) GetConstituentsRange(ctx context.Context, symbol string, from, to time.Time) (*ConstituentRangeResponse, error) {
+	q := url.Values{}
+	q.Set("etf", symbol)
+	q.Set("from", from.Format("2006-01-02"))
+	if !to.IsZero() {
+		q.Set("to", to.Format("2006-01-02"))
+	}
+
+	endpoint := fmt.Sprintf("%s/constituents?%s", c.baseURL, q.Encode())
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create request: %w", err)
+	}
+
+	var result ConstituentRangeResponse
 	if err := c.do(ctx, req, &result); err != nil {
 		return nil, err
 	}

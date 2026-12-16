@@ -4,6 +4,7 @@ HTTP client for the `market-data-service` proxy. Mirrors the routers
 exposed by the FastAPI app:
 
 - `GET /constituents?etf={ETF}&date={YYYY-MM-DD}`
+- `GET /constituents?etf={ETF}&from={YYYY-MM-DD}&to={YYYY-MM-DD}`
 - `GET /market-data/{ticker}?from={YYYY-MM-DD}&to={YYYY-MM-DD}`
 - `POST /market-data/batch`
 - `GET /market-calendar?date={YYYY-MM-DD}`
@@ -37,6 +38,17 @@ func main() {
 		log.Fatal(err)
 	}
 	log.Printf("%s on %s: %d holdings", constituents.Symbol, constituents.Date, len(constituents.Constituents))
+
+	history, err := client.GetConstituentsRange(ctx, "SPY",
+		time.Date(2026, 8, 10, 0, 0, 0, 0, time.UTC),
+		time.Date(2026, 8, 12, 0, 0, 0, 0, time.UTC),
+	)
+	if err != nil {
+		log.Fatal(err)
+	}
+	for _, snap := range history.Snapshots {
+		log.Printf("%s: %d holdings", snap.Date, len(snap.Constituents))
+	}
 
 	bars, err := client.GetBars(ctx, "AAPL",
 		time.Date(2026, 8, 10, 0, 0, 0, 0, time.UTC),
@@ -201,10 +213,12 @@ days the run covers.
 
 All methods return a plain `error`. The most common cases:
 
-- **400** — unsupported ETF symbol, or a market-calendar date outside
-  the supported range. The proxy's `detail` field is included in the
-  error message.
-- **404** — no constituents snapshot for the requested `(symbol, date)`.
+- **400** — unsupported ETF symbol, a market-calendar date outside the
+  supported range, or invalid query parameters (e.g. `to` before `from`).
+  The proxy's `detail` field is included in the error message.
+- **404** — no constituents snapshot for the requested `(symbol, date)`,
+  or no snapshots anywhere in the requested range. Dates missing inside a
+  range are omitted from `Snapshots`.
 - **5xx / network failure** — wrapped with the upstream `detail` if
   available, or the raw status code otherwise.
 

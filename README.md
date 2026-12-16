@@ -142,13 +142,40 @@ curl http://localhost:3556/health
 # {"status":"ok"}
 ```
 
-### `GET /constituents?etf={ETF}&date={YYYY-MM-DD}`
+### `GET /constituents?etf={ETF}&date={YYYY-MM-DD}` / `?etf={ETF}&from={YYYY-MM-DD}&to={YYYY-MM-DD}`
 
 Returns the holding tickers of a supported ETF for a specific snapshot
-date. Snapshots are stored on disk as one parquet file per ticker under
-`constituents_dir` (default `./data/constituents/`) and refreshed by
-`APScheduler` at 8:30 AM US/Eastern every day. If no snapshot exists
-for the requested date, returns **404**.
+date, or for a date range. Snapshots are stored on disk as one parquet
+file per ticker under `constituents_dir` (default `./data/constituents/`)
+and refreshed by `APScheduler` at 8:30 AM US/Eastern every day. If no
+snapshot exists for the requested date (or no snapshots exist in the
+requested range), returns **404**.
+
+| Query param | Type | Default | Notes |
+| --- | --- | --- | --- |
+| `etf` | string | required | ETF ticker (`SPY`, `QQQ`, `IWM`) |
+| `date` | `YYYY-MM-DD` | — | Single snapshot. Mutually exclusive with `from`/`to`. |
+| `from` | `YYYY-MM-DD` | — | Range start (inclusive) |
+| `to` | `YYYY-MM-DD` | today (NY) | Range end (inclusive); only valid with `from` |
+
+A range response omits dates with no stored snapshot:
+
+```bash
+curl 'http://localhost:3556/constituents?etf=SPY&from=2026-08-10&to=2026-08-12'
+```
+
+```json
+{
+  "symbol": "SPY",
+  "from": "2026-08-10",
+  "to": "2026-08-12",
+  "source": "parquet",
+  "snapshots": [
+    {"date": "2026-08-10", "constituents": ["NVDA", "AAPL", "..."]},
+    {"date": "2026-08-12", "constituents": ["NVDA", "MSFT", "..."]}
+  ]
+}
+```
 
 **Parquet schema** (one row per holding per snapshot date):
 

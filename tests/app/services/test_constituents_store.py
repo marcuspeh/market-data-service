@@ -12,6 +12,7 @@ import pytest
 from app.services.constituents_service import (
     ConstituentsService,
     SnapshotNotFoundError,
+    SnapshotRangeNotFoundError,
     UnsupportedSymbolError,
 )
 from app.services.constituents_store import (
@@ -221,6 +222,59 @@ class TestServiceRead:
         service = ConstituentsService(store=store)
         with pytest.raises(SnapshotNotFoundError, match="SPY"):
             service.get_constituents("SPY", date(2026, 8, 12))
+
+
+class TestServiceReadRange:
+    def test_returns_sorted_snapshots_and_omits_missing_dates(
+        self, store: ConstituentsStore
+    ):
+        store.write_snapshot("SPY", date(2026, 7, 31), ["OLD"])
+        store.write_snapshot("SPY", date(2026, 8, 12), ["NVDA", "MSFT"])
+        store.write_snapshot("SPY", date(2026, 8, 10), ["NVDA", "AAPL"])
+        store.write_snapshot("SPY", date(2026, 9, 1), ["AFTER"])
+
+        service = ConstituentsService(store=store)
+        result = service.get_constituents_range(
+            "SPY", date(2026, 7, 1), date(2026, 8, 31)
+        )
+
+        assert result == {
+            "symbol": "SPY",
+            "from": "2026-07-01",
+            "to": "2026-08-31",
+            "source": "parquet",
+            "snapshots": [
+                {"date": "2026-07-31", "constituents": ["OLD"]},
+                {"date": "2026-08-10", "constituents": ["NVDA", "AAPL"]},
+                {"date": "2026-08-12", "constituents": ["NVDA", "MSFT"]},
+            ],
+        }
+
+    def test_unknown_symbol_raises(self, store: ConstituentsStore):
+        service = ConstituentsService(store=store)
+        with pytest.raises(UnsupportedSymbolError, match="XLK"):
+            service.get_constituents_range(
+                "XLK", date(2026, 8, 1), date(2026, 8, 31)
+            )
+
+    def test_empty_range_raises_snapshot_range_not_found(
+        self, store: ConstituentsStore
+    ):
+        store.write_snapshot("SPY", date(2026, 8, 12), ["NVDA"])
+        service = ConstituentsService(store=store)
+        with pytest.raises(SnapshotRangeNotFoundError, match="SPY"):
+            service.get_constituents_range(
+                "SPY", date(2026, 9, 1), date(2026, 9, 30)
+            )
+
+    def test_inverted_range_raises_value_error(
+        self, store: ConstituentsStore
+    ):
+        service = ConstituentsService(store=store)
+        with pytest.raises(ValueError, match="on or after"):
+            service.get_constituents_range(
+                "SPY", date(2026, 8, 31), date(2026, 8, 1)
+            )
 
 
 def _holding(ticker: str) -> dict:
