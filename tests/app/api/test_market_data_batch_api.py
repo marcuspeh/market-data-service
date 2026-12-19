@@ -45,13 +45,18 @@ class FakeService:
     """Records the batch calls and replays a canned outcome."""
 
     def __init__(self) -> None:
-        self.calls: list[tuple[list[str], date, date]] = []
+        self.calls: list[tuple[list[str], date, date, bool]] = []
         self.fail: dict[str, Exception] = {}
 
     async def get_bars_batch(
-        self, tickers: list[str], start: date, end: date
+        self,
+        tickers: list[str],
+        start: date,
+        end: date,
+        *,
+        adjusted: bool = True,
     ) -> dict:
-        self.calls.append((list(tickers), start, end))
+        self.calls.append((list(tickers), start, end, adjusted))
         results = []
         errors = []
         for ticker in tickers:
@@ -67,7 +72,7 @@ class FakeIntradayService:
     """Records the intraday batch calls and replays a canned outcome."""
 
     def __init__(self) -> None:
-        self.calls: list[tuple[list[str], date, date, Interval]] = []
+        self.calls: list[tuple[list[str], date, date, Interval, bool]] = []
 
     async def get_bars_batch(
         self,
@@ -75,8 +80,10 @@ class FakeIntradayService:
         start: date,
         end: date,
         interval: Interval,
+        *,
+        adjusted: bool = True,
     ) -> dict:
-        self.calls.append((list(tickers), start, end, interval))
+        self.calls.append((list(tickers), start, end, interval, adjusted))
         results = []
         errors = []
         for ticker in tickers:
@@ -178,7 +185,7 @@ async def test_batch_defaults_to_today(
     )
 
     assert response.status_code == 200
-    _symbols, start, end = service.calls[0]
+    _symbols, start, end, _adjusted = service.calls[0]
     assert start == date(2026, 11, 1)
     assert end == market_data_api.Settings.now_ny_date()
 
@@ -221,9 +228,10 @@ async def test_batch_without_an_interval_uses_the_daily_service(
     assert response.status_code == 200
     assert len(service.calls) == 1
     assert intraday_service.calls == []
-    _symbols, start, end = service.calls[0]
+    _symbols, start, end, adjusted = service.calls[0]
     assert start == date(2026, 11, 1)
     assert end == date(2026, 11, 13)
+    assert adjusted is True
 
 
 async def test_batch_intraday_interval_uses_the_intraday_service(
@@ -244,11 +252,12 @@ async def test_batch_intraday_interval_uses_the_intraday_service(
     assert response.status_code == 200
     assert service.calls == []
     assert len(intraday_service.calls) == 1
-    symbols, start, end, interval = intraday_service.calls[0]
+    symbols, start, end, interval, adjusted = intraday_service.calls[0]
     assert symbols == ["AAPL", "MSFT"]
     assert start == date(2026, 11, 1)
     assert end == date(2026, 11, 13)
     assert interval is Interval.MIN_5
+    assert adjusted is True
 
 
 async def test_batch_rejects_an_unknown_interval(
@@ -269,3 +278,44 @@ async def test_batch_rejects_an_unknown_interval(
     assert response.status_code == 422
     assert service.calls == []
     assert intraday_service.calls == []
+
+
+async def test_batch_unadjusted_passes_the_flag_to_the_daily_service(
+    client: httpx.AsyncClient,
+    service: FakeService,
+    intraday_service: FakeIntradayService,
+):
+    response = await client.post(
+        "/market-data/batch",
+        json={
+            "symbols": ["AAPL"],
+            "from": "2026-11-01",
+            "to": "2026-11-13",
+            "adjusted": False,
+        },
+    )
+
+    assert response.status_code == 200
+    assert intraday_service.calls == []
+    assert service.calls[0][3] is False
+
+
+async def test_batch_unadjusted_passes_the_flag_to_the_intraday_service(
+    client: httpx.AsyncClient,
+    service: FakeService,
+    intraday_service: FakeIntradayService,
+):
+    response = await client.post(
+        "/market-data/batch",
+        json={
+            "symbols": ["AAPL"],
+            "from": "2026-11-01",
+            "to": "2026-11-13",
+            "interval": "5m",
+            "adjusted": False,
+        },
+    )
+
+    assert response.status_code == 200
+    assert service.calls == []
+    assert intraday_service.calls[0][4] is False

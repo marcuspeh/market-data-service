@@ -821,6 +821,27 @@ class TestAdjustments:
                 assert bars[session]["volume"] == pytest.approx(2000.0)
         assert bars[split_at]["close"] == pytest.approx(100.0)
 
+    async def test_unadjusted_skips_actions(
+        self,
+        service: IntradayBarsService,
+        actions_store: CorporateActionsStore,
+        calendar: MarketCalendar,
+    ):
+        start = TODAY - timedelta(days=10)
+        end = TODAY - timedelta(days=4)
+        sessions = calendar.sessions_in_range(start, end)
+
+        actions_store.upsert("AAPL", [_split(sessions[-1], 1.0, 2.0)])
+
+        result = await service.get_bars(
+            "AAPL", start, end, Interval.MIN_5, adjusted=False
+        )
+
+        bars = {b["date"]: b for b in result["bars"]}
+        for session in sessions:
+            assert bars[session]["close"] == pytest.approx(100.0)
+            assert bars[session]["volume"] == pytest.approx(1000.0)
+
 
 class TestBatch:
     async def test_results_cover_every_symbol(

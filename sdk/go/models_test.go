@@ -549,3 +549,112 @@ func TestGetBarsBatchDefaultsTheIntervalToDaily(t *testing.T) {
 		t.Errorf("Interval = %q, want %q", got, want)
 	}
 }
+
+func TestGetBarsWithOptionsSendsUnadjusted(t *testing.T) {
+	var query string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		query = r.URL.RawQuery
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(singleEraBody))
+	}))
+	defer server.Close()
+
+	client := NewClient(server.URL)
+	if _, err := client.GetBarsWithOptions(
+		context.Background(),
+		"AAPL",
+		time.Date(2026, 3, 2, 0, 0, 0, 0, time.UTC),
+		time.Date(2026, 3, 2, 0, 0, 0, 0, time.UTC),
+		BarsOptions{Interval: "5m", Unadjusted: true},
+	); err != nil {
+		t.Fatalf("GetBarsWithOptions failed: %v", err)
+	}
+
+	if got, want := query, "adjusted=false&from=2026-03-02&interval=5m&to=2026-03-02"; got != want {
+		t.Errorf("query = %q, want %q", got, want)
+	}
+}
+
+func TestGetBarsOmitsTheDefaultAdjusted(t *testing.T) {
+	var query string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		query = r.URL.RawQuery
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(singleEraBody))
+	}))
+	defer server.Close()
+
+	client := NewClient(server.URL)
+	if _, err := client.GetBars(
+		context.Background(),
+		"AAPL",
+		time.Date(2026, 3, 2, 0, 0, 0, 0, time.UTC),
+		time.Date(2026, 3, 2, 0, 0, 0, 0, time.UTC),
+	); err != nil {
+		t.Fatalf("GetBars failed: %v", err)
+	}
+
+	if strings.Contains(query, "adjusted") {
+		t.Errorf("query = %q, want no adjusted parameter", query)
+	}
+}
+
+func TestGetBarsBatchWithOptionsSendsUnadjusted(t *testing.T) {
+	var body []byte
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ = io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"results": [], "errors": []}`))
+	}))
+	defer server.Close()
+
+	client := NewClient(server.URL)
+	if _, err := client.GetBarsBatchWithOptions(
+		context.Background(),
+		[]string{"AAPL"},
+		time.Date(2026, 3, 2, 0, 0, 0, 0, time.UTC),
+		time.Time{},
+		BarsOptions{Interval: "1m", Unadjusted: true},
+	); err != nil {
+		t.Fatalf("GetBarsBatchWithOptions failed: %v", err)
+	}
+
+	var decoded map[string]interface{}
+	if err := json.Unmarshal(body, &decoded); err != nil {
+		t.Fatalf("decode failed: %v", err)
+	}
+	if got, want := decoded["adjusted"], false; got != want {
+		t.Errorf("adjusted = %v, want %v", got, want)
+	}
+	if got, want := decoded["interval"], "1m"; got != want {
+		t.Errorf("interval = %v, want %q", got, want)
+	}
+}
+
+func TestGetBarsBatchOmitsTheDefaultAdjusted(t *testing.T) {
+	var body []byte
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ = io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"results": [], "errors": []}`))
+	}))
+	defer server.Close()
+
+	client := NewClient(server.URL)
+	if _, err := client.GetBarsBatch(
+		context.Background(),
+		[]string{"AAPL"},
+		time.Date(2026, 3, 2, 0, 0, 0, 0, time.UTC),
+		time.Time{},
+	); err != nil {
+		t.Fatalf("GetBarsBatch failed: %v", err)
+	}
+
+	var decoded map[string]interface{}
+	if err := json.Unmarshal(body, &decoded); err != nil {
+		t.Fatalf("decode failed: %v", err)
+	}
+	if _, ok := decoded["adjusted"]; ok {
+		t.Errorf("body = %s, want no adjusted field", body)
+	}
+}

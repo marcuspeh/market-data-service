@@ -49,8 +49,17 @@ class FakeDailyService:
     def __init__(self) -> None:
         self.calls: list[dict] = []
 
-    async def get_bars(self, ticker: str, start: date, end: date) -> dict:
-        self.calls.append({"ticker": ticker, "start": start, "end": end})
+    async def get_bars(
+        self, ticker: str, start: date, end: date, *, adjusted: bool = True
+    ) -> dict:
+        self.calls.append(
+            {
+                "ticker": ticker,
+                "start": start,
+                "end": end,
+                "adjusted": adjusted,
+            }
+        )
         return _bars_payload(ticker, start, end)
 
 
@@ -62,7 +71,13 @@ class FakeIntradayService:
         self.error: Exception | None = None
 
     async def get_bars(
-        self, ticker: str, start: date, end: date, interval: Interval
+        self,
+        ticker: str,
+        start: date,
+        end: date,
+        interval: Interval,
+        *,
+        adjusted: bool = True,
     ) -> dict:
         self.calls.append(
             {
@@ -70,6 +85,7 @@ class FakeIntradayService:
                 "start": start,
                 "end": end,
                 "interval": interval,
+                "adjusted": adjusted,
             }
         )
         if self.error is not None:
@@ -125,6 +141,7 @@ async def test_default_interval_uses_the_daily_service(
     assert call["ticker"] == "AAPL"
     assert call["start"] == date(2026, 11, 1)
     assert call["end"] == date(2026, 11, 13)
+    assert call["adjusted"] is True
 
 
 async def test_intraday_interval_uses_the_intraday_service(
@@ -149,6 +166,63 @@ async def test_intraday_interval_uses_the_intraday_service(
     assert call["start"] == date(2026, 11, 1)
     assert call["end"] == date(2026, 11, 13)
     assert call["interval"] is Interval.MIN_5
+    assert call["adjusted"] is True
+
+
+async def test_unadjusted_uses_the_daily_service(
+    client: httpx.AsyncClient,
+    daily_service: FakeDailyService,
+    intraday_service: FakeIntradayService,
+):
+    response = await client.get(
+        "/market-data/AAPL",
+        params={
+            "from": "2026-11-01",
+            "to": "2026-11-13",
+            "adjusted": "false",
+        },
+    )
+
+    assert response.status_code == 200
+    assert len(daily_service.calls) == 1
+    assert daily_service.calls[0]["adjusted"] is False
+    assert intraday_service.calls == []
+
+
+async def test_unadjusted_intraday_uses_the_intraday_service(
+    client: httpx.AsyncClient,
+    daily_service: FakeDailyService,
+    intraday_service: FakeIntradayService,
+):
+    response = await client.get(
+        "/market-data/AAPL",
+        params={
+            "from": "2026-11-01",
+            "to": "2026-11-13",
+            "interval": "5m",
+            "adjusted": "false",
+        },
+    )
+
+    assert response.status_code == 200
+    assert daily_service.calls == []
+    assert len(intraday_service.calls) == 1
+    assert intraday_service.calls[0]["adjusted"] is False
+
+
+async def test_non_boolean_adjusted_is_rejected(
+    client: httpx.AsyncClient,
+    daily_service: FakeDailyService,
+    intraday_service: FakeIntradayService,
+):
+    response = await client.get(
+        "/market-data/AAPL",
+        params={"from": "2026-11-01", "to": "2026-11-13", "adjusted": "maybe"},
+    )
+
+    assert response.status_code == 422
+    assert daily_service.calls == []
+    assert intraday_service.calls == []
 
 
 async def test_unknown_interval_is_rejected(

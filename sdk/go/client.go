@@ -100,24 +100,40 @@ func (c *Client) GetConstituentsRange(ctx context.Context, symbol string, from, 
 	return &result, nil
 }
 
+// BarsOptions selects non-default bar query options. The zero value asks
+// for daily, split/dividend-adjusted bars.
+type BarsOptions struct {
+	// Interval selects the bar size ("1d", "1m", "5m", "15m", "30m").
+	// Empty means "1d".
+	Interval string
+	// Unadjusted requests the raw prices, without split/dividend
+	// back-adjustment (the proxy's adjusted=false).
+	Unadjusted bool
+}
+
 // GetBars returns daily OHLCV bars for `ticker` between `from` (inclusive)
 // and `to` (inclusive, defaults to today on the proxy side).
 //
 // The signature is fixed by external consumers that declare a
-// MarketSource interface, so the interval lives in
-// GetBarsWithInterval instead.
+// MarketSource interface, so the interval and adjustment options live in
+// GetBarsWithInterval and GetBarsWithOptions instead.
 func (c *Client) GetBars(ctx context.Context, ticker string, from, to time.Time) (*BarsResponse, error) {
-	return c.getBars(ctx, ticker, from, to, "")
+	return c.getBars(ctx, ticker, from, to, BarsOptions{})
 }
 
 // GetBarsWithInterval returns OHLCV bars for `ticker` at the given
 // interval ("1d", "1m", "5m", "15m", "30m") between `from` (inclusive)
 // and `to` (inclusive, defaults to today on the proxy side).
 func (c *Client) GetBarsWithInterval(ctx context.Context, ticker string, from, to time.Time, interval string) (*BarsResponse, error) {
-	return c.getBars(ctx, ticker, from, to, interval)
+	return c.getBars(ctx, ticker, from, to, BarsOptions{Interval: interval})
 }
 
-func (c *Client) getBars(ctx context.Context, ticker string, from, to time.Time, interval string) (*BarsResponse, error) {
+// GetBarsWithOptions returns OHLCV bars for `ticker` using opts.
+func (c *Client) GetBarsWithOptions(ctx context.Context, ticker string, from, to time.Time, opts BarsOptions) (*BarsResponse, error) {
+	return c.getBars(ctx, ticker, from, to, opts)
+}
+
+func (c *Client) getBars(ctx context.Context, ticker string, from, to time.Time, opts BarsOptions) (*BarsResponse, error) {
 	q := url.Values{}
 	q.Set("from", from.Format("2006-01-02"))
 	if !to.IsZero() {
@@ -125,8 +141,12 @@ func (c *Client) getBars(ctx context.Context, ticker string, from, to time.Time,
 	}
 	// An empty interval leaves the parameter off the wire, so a daily
 	// request is byte-identical to one made before intervals existed.
-	if interval != "" {
-		q.Set("interval", interval)
+	if opts.Interval != "" {
+		q.Set("interval", opts.Interval)
+	}
+	// Adjusted is the proxy's default; only the override is sent.
+	if opts.Unadjusted {
+		q.Set("adjusted", "false")
 	}
 
 	endpoint := fmt.Sprintf("%s/market-data/%s?%s", c.baseURL, url.PathEscape(ticker), q.Encode())
@@ -153,20 +173,26 @@ func (c *Client) getBars(ctx context.Context, ticker string, from, to time.Time,
 // whole call.
 //
 // The signature is fixed by external consumers that declare a
-// MarketSource interface, so the interval lives in
-// GetBarsBatchWithInterval instead.
+// MarketSource interface, so the interval and adjustment options live in
+// GetBarsBatchWithInterval and GetBarsBatchWithOptions instead.
 func (c *Client) GetBarsBatch(ctx context.Context, symbols []string, from, to time.Time) (*BatchBarsResponse, error) {
-	return c.getBarsBatch(ctx, symbols, from, to, "")
+	return c.getBarsBatch(ctx, symbols, from, to, BarsOptions{})
 }
 
 // GetBarsBatchWithInterval returns OHLCV bars for several symbols at
 // once, over the same window, at the given interval ("1d", "1m", "5m",
 // "15m", "30m").
 func (c *Client) GetBarsBatchWithInterval(ctx context.Context, symbols []string, from, to time.Time, interval string) (*BatchBarsResponse, error) {
-	return c.getBarsBatch(ctx, symbols, from, to, interval)
+	return c.getBarsBatch(ctx, symbols, from, to, BarsOptions{Interval: interval})
 }
 
-func (c *Client) getBarsBatch(ctx context.Context, symbols []string, from, to time.Time, interval string) (*BatchBarsResponse, error) {
+// GetBarsBatchWithOptions returns OHLCV bars for several symbols at once
+// using opts.
+func (c *Client) GetBarsBatchWithOptions(ctx context.Context, symbols []string, from, to time.Time, opts BarsOptions) (*BatchBarsResponse, error) {
+	return c.getBarsBatch(ctx, symbols, from, to, opts)
+}
+
+func (c *Client) getBarsBatch(ctx context.Context, symbols []string, from, to time.Time, opts BarsOptions) (*BatchBarsResponse, error) {
 	body := map[string]interface{}{
 		"symbols": symbols,
 		"from":    from.Format("2006-01-02"),
@@ -176,8 +202,12 @@ func (c *Client) getBarsBatch(ctx context.Context, symbols []string, from, to ti
 	}
 	// An empty interval leaves the field out of the body, so a daily
 	// request is byte-identical to one made before intervals existed.
-	if interval != "" {
-		body["interval"] = interval
+	if opts.Interval != "" {
+		body["interval"] = opts.Interval
+	}
+	// Adjusted is the proxy's default; only the override is sent.
+	if opts.Unadjusted {
+		body["adjusted"] = false
 	}
 
 	payload, err := json.Marshal(body)

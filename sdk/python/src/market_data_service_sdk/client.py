@@ -285,12 +285,17 @@ class MarketDataClient(_BaseClient):
         to: Optional[date] = None,
         *,
         interval: str = "1d",
+        adjusted: bool = True,
     ) -> BarsResponse:
         """Return OHLCV bars for a ticker over a closed date range.
 
         ``interval`` selects the bar size ("1d", "1m", "5m", "15m",
         "30m"). The default is left out of the request, so the proxy
         keeps serving daily bars.
+
+        ``adjusted`` defaults to True: prices are back-adjusted for
+        splits and cash dividends. Pass ``adjusted=False`` for the raw,
+        unadjusted series.
         """
         ticker = ticker.upper()
         params: dict[str, str] = {"from": from_.isoformat()}
@@ -298,6 +303,8 @@ class MarketDataClient(_BaseClient):
             params["to"] = to.isoformat()
         if interval != "1d":
             params["interval"] = interval
+        if not adjusted:
+            params["adjusted"] = "false"
 
         url = f"{self._base_url}/market-data/{quote(ticker, safe='')}"
         response = await self._http.get(url, params=params)
@@ -312,6 +319,7 @@ class MarketDataClient(_BaseClient):
         to: Optional[date] = None,
         *,
         interval: str = "1d",
+        adjusted: bool = True,
     ) -> BatchBarsResponse:
         """Return bars for several symbols in one request.
 
@@ -320,6 +328,10 @@ class MarketDataClient(_BaseClient):
 
         ``interval`` selects the bar size ("1d", "1m", "5m", "15m",
         "30m"). The default is left out of the request body.
+
+        ``adjusted`` defaults to True: prices are back-adjusted for
+        splits and cash dividends. Pass ``adjusted=False`` for the raw,
+        unadjusted series.
         """
         body: dict[str, object] = {
             "symbols": [s.upper() for s in symbols],
@@ -329,6 +341,8 @@ class MarketDataClient(_BaseClient):
             body["to"] = to.isoformat()
         if interval != "1d":
             body["interval"] = interval
+        if not adjusted:
+            body["adjusted"] = False
 
         url = f"{self._base_url}/market-data/batch"
         response = await self._http.post(url, json=body)
@@ -439,12 +453,17 @@ class SyncMarketDataClient(_BaseClient):
         to: Optional[date] = None,
         *,
         interval: str = "1d",
+        adjusted: bool = True,
     ) -> BarsResponse:
         """Return OHLCV bars for a ticker over a closed date range.
 
         ``interval`` selects the bar size ("1d", "1m", "5m", "15m",
         "30m"). The default is left out of the request, so the proxy
         keeps serving daily bars.
+
+        ``adjusted`` defaults to True: prices are back-adjusted for
+        splits and cash dividends. Pass ``adjusted=False`` for the raw,
+        unadjusted series.
         """
         ticker = ticker.upper()
         params: dict[str, str] = {"from": from_.isoformat()}
@@ -452,6 +471,8 @@ class SyncMarketDataClient(_BaseClient):
             params["to"] = to.isoformat()
         if interval != "1d":
             params["interval"] = interval
+        if not adjusted:
+            params["adjusted"] = "false"
 
         url = f"{self._base_url}/market-data/{quote(ticker, safe='')}"
         response = self._http.get(url, params=params)
@@ -466,6 +487,7 @@ class SyncMarketDataClient(_BaseClient):
         to: Optional[date] = None,
         *,
         interval: str = "1d",
+        adjusted: bool = True,
     ) -> BatchBarsResponse:
         """Return bars for several symbols in one request.
 
@@ -474,6 +496,10 @@ class SyncMarketDataClient(_BaseClient):
 
         ``interval`` selects the bar size ("1d", "1m", "5m", "15m",
         "30m"). The default is left out of the request body.
+
+        ``adjusted`` defaults to True: prices are back-adjusted for
+        splits and cash dividends. Pass ``adjusted=False`` for the raw,
+        unadjusted series.
         """
         body: dict[str, object] = {
             "symbols": [s.upper() for s in symbols],
@@ -483,6 +509,8 @@ class SyncMarketDataClient(_BaseClient):
             body["to"] = to.isoformat()
         if interval != "1d":
             body["interval"] = interval
+        if not adjusted:
+            body["adjusted"] = False
 
         url = f"{self._base_url}/market-data/batch"
         response = self._http.post(url, json=body)

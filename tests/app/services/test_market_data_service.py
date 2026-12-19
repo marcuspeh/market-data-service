@@ -879,6 +879,37 @@ class TestAdjustmentsOnRead:
         assert bars[start]["volume"] == pytest.approx(2000.0)
         assert bars[start + timedelta(days=2)]["volume"] == pytest.approx(1000.0)
 
+    async def test_unadjusted_skips_actions(
+        self,
+        service: MarketDataService,
+        store: MarketBarsStore,
+        actions_store: CorporateActionsStore,
+        today: date,
+    ):
+        end = today - timedelta(days=1)
+        start = end - timedelta(days=4)
+        store.write_bars(
+            "AAPL",
+            [
+                _bar(start + timedelta(days=i), close=200.0, volume=1000.0)
+                for i in range(5)
+            ],
+        )
+        actions_store.upsert(
+            "AAPL",
+            [
+                _split(start + timedelta(days=2), 1.0, 2.0),
+                _dividend(start + timedelta(days=3), 2.0),
+            ],
+        )
+
+        result = await service.get_bars("AAPL", start, end, adjusted=False)
+        bars = {b["date"]: b for b in result["bars"]}
+
+        for bar_date in [start + timedelta(days=i) for i in range(5)]:
+            assert bars[bar_date]["close"] == pytest.approx(200.0)
+            assert bars[bar_date]["volume"] == pytest.approx(1000.0)
+
     async def test_raw_prices_are_stored_unadjusted(
         self,
         service: MarketDataService,

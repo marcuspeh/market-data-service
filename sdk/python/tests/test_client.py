@@ -528,6 +528,137 @@ async def test_get_bars_batch_omits_the_default_interval() -> None:
     assert result.results[0].interval == "1d"
 
 
+@pytest.mark.asyncio
+async def test_get_bars_sends_unadjusted() -> None:
+    seen: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["url"] = str(request.url)
+        return httpx.Response(
+            200,
+            json={
+                "ticker": "AAPL",
+                "from": "2026-08-10",
+                "to": "2026-08-20",
+                "backfilled_bars": 0,
+                "bars": [],
+            },
+        )
+
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(transport=transport) as http:
+        client = MarketDataClient(http_client=http)
+        await client.get_bars(
+            "AAPL",
+            from_=date(2026, 8, 10),
+            to=date(2026, 8, 20),
+            adjusted=False,
+        )
+
+    assert "adjusted=false" in seen["url"]
+
+
+@pytest.mark.asyncio
+async def test_get_bars_omits_the_default_adjusted() -> None:
+    seen: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["url"] = str(request.url)
+        return httpx.Response(
+            200,
+            json={
+                "ticker": "AAPL",
+                "from": "2026-08-10",
+                "to": "2026-08-20",
+                "backfilled_bars": 0,
+                "bars": [],
+            },
+        )
+
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(transport=transport) as http:
+        client = MarketDataClient(http_client=http)
+        await client.get_bars(
+            "AAPL", from_=date(2026, 8, 10), to=date(2026, 8, 20)
+        )
+
+    assert "adjusted" not in seen["url"]
+
+
+@pytest.mark.asyncio
+async def test_get_bars_batch_sends_unadjusted() -> None:
+    seen: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["body"] = json.loads(request.content)
+        return httpx.Response(
+            200,
+            json={"results": [], "errors": []},
+        )
+
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(transport=transport) as http:
+        client = MarketDataClient(http_client=http)
+        await client.get_bars_batch(
+            ["AAPL"],
+            from_=date(2026, 8, 10),
+            to=date(2026, 8, 20),
+            adjusted=False,
+        )
+
+    assert seen["body"]["adjusted"] is False
+
+
+@pytest.mark.asyncio
+async def test_get_bars_batch_omits_the_default_adjusted() -> None:
+    seen: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["body"] = json.loads(request.content)
+        return httpx.Response(
+            200,
+            json={"results": [], "errors": []},
+        )
+
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(transport=transport) as http:
+        client = MarketDataClient(http_client=http)
+        await client.get_bars_batch(
+            ["AAPL"], from_=date(2026, 8, 10), to=date(2026, 8, 20)
+        )
+
+    assert "adjusted" not in seen["body"]
+
+
+def test_sync_client_get_bars_sends_unadjusted() -> None:
+    seen: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["url"] = str(request.url)
+        return httpx.Response(
+            200,
+            json={
+                "ticker": "AAPL",
+                "from": "2026-08-10",
+                "to": "2026-08-20",
+                "backfilled_bars": 0,
+                "bars": [],
+            },
+        )
+
+    transport = httpx.MockTransport(handler)
+    with httpx.Client(transport=transport) as http:
+        client = SyncMarketDataClient(http_client=http)
+        client.get_bars(
+            "AAPL",
+            from_=date(2026, 8, 10),
+            to=date(2026, 8, 20),
+            adjusted=False,
+        )
+
+    assert "adjusted=false" in seen["url"]
+
+
 def test_sync_client_get_bars_sends_the_interval() -> None:
     seen: dict[str, Any] = {}
 

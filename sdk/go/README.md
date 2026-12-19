@@ -5,7 +5,7 @@ exposed by the FastAPI app:
 
 - `GET /constituents?etf={ETF}&date={YYYY-MM-DD}`
 - `GET /constituents?etf={ETF}&from={YYYY-MM-DD}&to={YYYY-MM-DD}`
-- `GET /market-data/{ticker}?from={YYYY-MM-DD}&to={YYYY-MM-DD}&interval={1d|1m|5m|15m|30m}`
+- `GET /market-data/{ticker}?from={YYYY-MM-DD}&to={YYYY-MM-DD}&interval={1d|1m|5m|15m|30m}&adjusted={true|false}`
 - `POST /market-data/batch`
 - `GET /market-calendar?date={YYYY-MM-DD}`
 
@@ -83,6 +83,17 @@ func main() {
 		log.Fatal(err)
 	}
 	log.Printf("%s 5m bars: %d", intraday.Ticker, len(intraday.Bars))
+
+	// Raw, unadjusted prices: set Unadjusted on BarsOptions.
+	raw, err := client.GetBarsWithOptions(ctx, "AAPL",
+		time.Date(2026, 8, 10, 0, 0, 0, 0, time.UTC),
+		time.Date(2026, 8, 20, 0, 0, 0, 0, time.UTC),
+		marketdata.BarsOptions{Unadjusted: true},
+	)
+	if err != nil {
+		log.Fatal(err)
+	}
+	log.Printf("%s raw bars: %d", raw.Ticker, len(raw.Bars))
 
 	// Many symbols in one request — one HTTP call instead of one per symbol.
 	batch, err := client.GetBarsBatch(ctx, []string{"AAPL", "MSFT"},

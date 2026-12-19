@@ -10,7 +10,8 @@ The two paths share one view of the world:
 * **Prices are stored raw** and adjusted on read, exactly as on the daily
   path — the cache holds Polygon's prices verbatim and
   :func:`app.services.adjustments.apply_adjustments` rebuilds the adjusted
-  series from the ticker's corporate-action records.
+  series from the ticker's corporate-action records. ``adjusted=False``
+  serves the raw series instead.
 * **One symbol era is served at a time.** The era comes from the *daily*
   cache, never from intraday gaps: intraday bars must not straddle the
   seam between two issuers, so the daily path resolves the era and the
@@ -93,6 +94,8 @@ class IntradayBarsService:
         start: date,
         end: date,
         interval: Interval,
+        *,
+        adjusted: bool = True,
     ) -> dict[str, Any]:
         """The intraday bars of ``ticker`` over ``[start, end]``.
 
@@ -144,24 +147,25 @@ class IntradayBarsService:
             )
         )
 
-        if served is not None:
-            action_end = today
-            # The active issuer — the last segment — is still trading, so
-            # its era runs up to today even though the cache only holds
-            # bars up to the last completed session. An era that has been
-            # taken over is bounded by its own last bar.
-            era_end = today if served is segments[-1] else served.end
-        else:
-            action_end = min(end, today)
-            era_end = None
+        if adjusted:
+            if served is not None:
+                action_end = today
+                # The active issuer — the last segment — is still trading,
+                # so its era runs up to today even though the cache only
+                # holds bars up to the last completed session. An era that
+                # has been taken over is bounded by its own last bar.
+                era_end = today if served is segments[-1] else served.end
+            else:
+                action_end = min(end, today)
+                era_end = None
 
-        actions = await self._daily.read_actions(
-            ticker, history.action_start, action_end
-        )
-        adjusted = apply_adjustments(rows, actions, era_end=era_end)
+            actions = await self._daily.read_actions(
+                ticker, history.action_start, action_end
+            )
+            rows = apply_adjustments(rows, actions, era_end=era_end)
         # The rows may include the pre-window lookback used to size a
         # dividend that opens the window; only the window is returned.
-        bars = [row for row in adjusted if start <= row["date"] <= end]
+        bars = [row for row in rows if start <= row["date"] <= end]
         bars.sort(key=lambda b: b["timestamp"])
 
         reaching = [
@@ -196,6 +200,8 @@ class IntradayBarsService:
         start: date,
         end: date,
         interval: Interval,
+        *,
+        adjusted: bool = True,
     ) -> dict[str, Any]:
         """Fetch intraday bars for several tickers over the same window.
 
@@ -209,7 +215,7 @@ class IntradayBarsService:
             async with semaphore:
                 try:
                     return await self.get_bars(
-                        ticker, start, end, interval
+                        ticker, start, end, interval, adjusted=adjusted
                     )
                 except Exception as e:  # noqa: BLE001 — per-symbol isolation
                     return e

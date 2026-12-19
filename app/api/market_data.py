@@ -73,6 +73,13 @@ async def get_market_data(
             "for intraday bars."
         ),
     ),
+    adjusted: bool = Query(
+        True,
+        description=(
+            "Back-adjust split and dividend prices. Set to false for the "
+            "raw, unadjusted series."
+        ),
+    ),
 ):
     if to is None:
         # "Today" is the US/Eastern calendar date, matching every other
@@ -85,6 +92,7 @@ async def get_market_data(
                 ticker=ticker,
                 start=from_,
                 end=to,
+                adjusted=adjusted,
             )
         else:
             result = await _intraday_service.get_bars(
@@ -92,6 +100,7 @@ async def get_market_data(
                 start=from_,
                 end=to,
                 interval=interval,
+                adjusted=adjusted,
             )
         return build_bars_response(result)
     except ValueError as e:
@@ -128,10 +137,12 @@ async def get_market_data_batch(payload: BatchBarsRequestIn):
 
     log.info("Batch request for %d symbol(s)", len(symbols))
     if payload.interval is Interval.DAY:
-        outcome = await _service.get_bars_batch(symbols, from_, to)
+        outcome = await _service.get_bars_batch(
+            symbols, from_, to, adjusted=payload.adjusted
+        )
     else:
         outcome = await _intraday_service.get_bars_batch(
-            symbols, from_, to, payload.interval
+            symbols, from_, to, payload.interval, adjusted=payload.adjusted
         )
 
     errors = []

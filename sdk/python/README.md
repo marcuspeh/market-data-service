@@ -5,7 +5,7 @@ routers exposed by the FastAPI app:
 
 - `GET /constituents?etf={ETF}&date={YYYY-MM-DD}`
 - `GET /constituents?etf={ETF}&from={YYYY-MM-DD}&to={YYYY-MM-DD}`
-- `GET /market-data/{ticker}?from={YYYY-MM-DD}&to={YYYY-MM-DD}&interval={1d|1m|5m|15m|30m}`
+- `GET /market-data/{ticker}?from={YYYY-MM-DD}&to={YYYY-MM-DD}&interval={1d|1m|5m|15m|30m}&adjusted={true|false}`
 - `POST /market-data/batch`
 - `GET /market-calendar?date={YYYY-MM-DD}`
 
@@ -65,6 +65,15 @@ async def main():
             interval="5m",
         )
         print(intraday.interval, len(intraday.bars))
+
+        # Raw, unadjusted prices: pass adjusted=False (default is True).
+        raw = await client.get_bars(
+            "AAPL",
+            from_=date(2026, 8, 10),
+            to=date(2026, 8, 20),
+            adjusted=False,
+        )
+        print(raw.bars[0].close)
 
         # Many symbols in one request — one HTTP call instead of one per symbol.
         batch = await client.get_bars_batch(

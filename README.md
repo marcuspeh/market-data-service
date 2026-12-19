@@ -231,14 +231,16 @@ from Longbridge via `LongbridgeClient` and is **never persisted** —
 it may still be forming.
 
 Prices are stored **raw** (Polygon `adjusted=false`) and adjusted for
-splits and cash dividends at read time, anchored at the last bar of the
-requested window. See [Price adjustment](#price-adjustment).
+splits and cash dividends at read time, anchored at the issuer's last
+bar. Pass `adjusted=false` to get the raw, unadjusted prices instead.
+See [Price adjustment](#price-adjustment).
 
 | Query param | Type | Default | Notes |
 | --- | --- | --- | --- |
 | `from` | `YYYY-MM-DD` | required | Start date (inclusive) |
 | `to` | `YYYY-MM-DD` | today (NY) | End date (inclusive) |
 | `interval` | `1d`, `1m`, `5m`, `15m`, `30m` | `1d` | Bar interval. An unknown value is rejected with **422** by FastAPI's query validation |
+| `adjusted` | `bool` | `true` | Back-adjust split and dividend prices. `false` returns the raw series |
 
 Each bar in the response is tagged with `source`:
 
@@ -390,6 +392,7 @@ instead of one per symbol.
 | `from` | `YYYY-MM-DD` | required | Start date (inclusive) |
 | `to` | `YYYY-MM-DD` | today (NY) | End date (inclusive) |
 | `interval` | `1d`, `1m`, `5m`, `15m`, `30m` | `1d` | Bar interval. An unknown value is rejected with **422** by FastAPI's body validation. Omit it for daily bars. |
+| `adjusted` | `bool` | `true` | Back-adjust split and dividend prices. `false` returns the raw series |
 
 ```bash
 curl -X POST 'http://localhost:3556/market-data/batch' \
@@ -497,9 +500,12 @@ curl 'http://localhost:3556/market-calendar?date=2026-11-27'
 
 Both SDKs take the interval as an argument and report the served one on
 the response (`BarsResponse.interval`, defaulting to `"1d"` when the
-server does not name one).
+server does not name one). Both also accept an adjustment option: the
+adjusted view is the default, and setting it explicitly requests the raw
+series.
 
-**Python** — `interval` is keyword-only and defaults to `"1d"`:
+**Python** — `interval` is keyword-only and defaults to `"1d"`;
+`adjusted` defaults to `True`:
 
 ```python
 bars = await client.get_bars(
@@ -514,22 +520,34 @@ batch = await client.get_bars_batch(
     to=date(2026, 8, 20),
     interval="5m",
 )
+raw = await client.get_bars(
+    "AAPL",
+    from_=date(2026, 8, 10),
+    to=date(2026, 8, 20),
+    adjusted=False,
+)
 ```
 
-**Go** — the interval lives on two new methods, `GetBarsWithInterval` and
-`GetBarsBatchWithInterval`:
+**Go** — the interval lives on `GetBarsWithInterval` and
+`GetBarsBatchWithInterval`; other combinations (such as unadjusted bars)
+use `GetBarsWithOptions` and `GetBarsBatchWithOptions` with a
+`BarsOptions` struct:
 
 ```go
 bars, err := client.GetBarsWithInterval(ctx, "AAPL", from, to, "5m")
 batch, err := client.GetBarsBatchWithInterval(ctx, []string{"AAPL", "MSFT"}, from, to, "5m")
+raw, err := client.GetBarsWithOptions(ctx, "AAPL", from, to, marketdata.BarsOptions{
+    Unadjusted: true,
+})
 ```
 
 `GetBars` and `GetBarsBatch` keep their existing signatures and send no
-interval: those signatures are fixed by an external consumer that
-declares a `MarketSource` interface, so they could not take one.
+interval or `adjusted` parameter: those signatures are fixed by an
+external consumer that declares a `MarketSource` interface, so they
+could not take them.
 
-The default is left out of the request in both SDKs, so a daily request
-is byte-identical to one made before intervals existed.
+The defaults are left out of the request in both SDKs, so a daily,
+adjusted request is byte-identical to one made before intervals existed.
 
 **Timeout.** The Python SDK's default timeout is 10 seconds. A cold
 intraday request at the bar cap can take several seconds — long enough
@@ -566,6 +584,14 @@ on each request:
 
 Intraday bars follow the same rules: they are stored raw and adjusted
 on read, the same way the daily ones are.
+
+**Unadjusted series.** Both endpoints accept `adjusted=false` (query
+parameter on `GET /market-data/{ticker}`, body field on
+`POST /market-data/batch`) to return the raw prices and volumes as stored
+— splits and dividends are not applied. This works for daily and
+intraday bars alike. Symbol-era resolution still applies: only one
+issuer's run is served, since a reused ticker is a different security,
+not an adjustment.
 
 The series is anchored at the **_issuer's last bar_**, not at the end of the
 requested window, so a bar's price is a function of the data and not of the

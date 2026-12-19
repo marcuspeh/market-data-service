@@ -3,12 +3,15 @@
 Bars are persisted exactly as the upstreams publish them. Splits and
 cash dividends live in a separate store
 (:mod:`app.services.corporate_actions_store`) and the adjusted view is
-rebuilt on every read by :func:`app.services.adjustments.apply_adjustments`.
-Stored prices therefore never move, and reconciliation is a cheap
-corporate-action sync instead of a price rewrite.
+rebuilt on every read by :func:`app.services.adjustments.apply_adjustments`
+(unless the caller asks for the unadjusted, raw view with
+``adjusted=False``). Stored prices therefore never move, and
+reconciliation is a cheap corporate-action sync instead of a price
+rewrite.
 
-Today's bar comes from Longbridge, is adjusted through the same read
-path, and is never persisted — Polygon owns settled history.
+Today's bar comes from Longbridge, goes through the same read path
+(including adjustment, unless the caller asks for the unadjusted view),
+and is never persisted — Polygon owns settled history.
 
 Symbol eras
 ------------
@@ -306,6 +309,8 @@ class MarketDataService:
         ticker: str,
         start: date,
         end: date,
+        *,
+        adjusted: bool = True,
     ) -> dict[str, Any]:
         ticker = ticker.upper()
 
@@ -365,26 +370,27 @@ class MarketDataService:
             else:
                 log.info("Longbridge returned no bar for %s today", ticker)
 
-        if served is not None:
-            action_end = today
-            # The active issuer — the last segment — is still trading, so
-            # its era runs up to today even though the cache only holds
-            # bars up to the last completed session. A split or dividend
-            # dated today belongs to it and adjusts the bars before it.
-            # Only an era that has been taken over is bounded by its own
-            # last bar.
-            era_end = today if served is segments[-1] else served.end
-        else:
-            action_end = min(end, today)
-            era_end = None
+        if adjusted:
+            if served is not None:
+                action_end = today
+                # The active issuer — the last segment — is still trading,
+                # so its era runs up to today even though the cache only
+                # holds bars up to the last completed session. A split or
+                # dividend dated today belongs to it and adjusts the bars
+                # before it. Only an era that has been taken over is
+                # bounded by its own last bar.
+                era_end = today if served is segments[-1] else served.end
+            else:
+                action_end = min(end, today)
+                era_end = None
 
-        actions = await asyncio.to_thread(
-            self._actions.read, ticker, action_start, action_end
-        )
-        adjusted = apply_adjustments(rows, actions, era_end=era_end)
+            actions = await asyncio.to_thread(
+                self._actions.read, ticker, action_start, action_end
+            )
+            rows = apply_adjustments(rows, actions, era_end=era_end)
         # ``rows`` may include the pre-window lookback used to size a
         # dividend that opens the window; only the window is returned.
-        bars = [row for row in adjusted if start <= row["date"] <= end]
+        bars = [row for row in rows if start <= row["date"] <= end]
         bars.sort(key=lambda b: b["timestamp"])
 
         reaching = [
@@ -417,6 +423,8 @@ class MarketDataService:
         tickers: list[str],
         start: date,
         end: date,
+        *,
+        adjusted: bool = True,
     ) -> dict[str, Any]:
         """Fetch bars for several tickers over the same window.
 
@@ -429,7 +437,9 @@ class MarketDataService:
         async def fetch(ticker: str) -> dict[str, Any] | Exception:
             async with semaphore:
                 try:
-                    return await self.get_bars(ticker, start, end)
+                    return await self.get_bars(
+                        ticker, start, end, adjusted=adjusted
+                    )
                 except Exception as e:  # noqa: BLE001 — per-symbol isolation
                     return e
 

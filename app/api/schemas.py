@@ -202,6 +202,13 @@ class BatchBarsRequestIn(BaseModel):
             "for intraday bars."
         ),
     )
+    adjusted: bool = Field(
+        True,
+        description=(
+            "Back-adjust split and dividend prices. Set to false for the "
+            "raw, unadjusted series."
+        ),
+    )
 
     model_config = {"populate_by_name": True}
 
