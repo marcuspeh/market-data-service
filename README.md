@@ -126,6 +126,7 @@ All settings come from environment variables (or a `.env` file via
 | `LONGBRIDGE_APP_SECRET` | _empty_ | Longbridge OpenAPI app secret |
 | `LONGBRIDGE_ACCESS_TOKEN` | _empty_ | Longbridge OpenAPI legacy access token |
 | `LONGBRIDGE_TIMEOUT_SECONDS` | `10` | Request timeout for the Longbridge client |
+| `LONGBRIDGE_PROBE_INTERVAL_SECONDS` | `60` | How often the background `/health` probe checks the Longbridge session |
 | `LONGBRIDGE_REGION` | `us` | Longbridge endpoint region: `us` or `cn` (mainland-China endpoints) |
 | `LONGBRIDGE_REGION_SUFFIX` | `.US` | Suffix appended to bare tickers (e.g. `AAPL` → `AAPL.US`) |
 | `APP_PORT` | `3556` | Host port the FastAPI app listens on |
@@ -146,12 +147,24 @@ Responses of 500 bytes or more are gzip-compressed when the caller sends
 
 ### `GET /health`
 
-Liveness probe.
+Readiness probe. Returns **200** only when every check passes; otherwise
+**503** with `"status": "unhealthy"`.
 
 ```bash
-curl http://localhost:3556/health
-# {"status":"ok"}
+curl -i http://localhost:3556/health
+# HTTP/1.1 200 OK
+# {"status":"ok","checks":{"polygon_api_key":{"ok":true},"cache_dir":{"ok":true},"longbridge":{"ok":true}}}
 ```
+
+| Check | Healthy when |
+| --- | --- |
+| `polygon_api_key` | `POLYGON_API_KEY` is non-empty |
+| `cache_dir` | `DATA_DIR` exists and accepts a write |
+| `longbridge` | `LONGBRIDGE_*` credentials are configured and the background probe's last authenticated call succeeded within the last three probe intervals |
+
+A failing check carries a `detail` string. The Longbridge probe runs at
+startup and every `LONGBRIDGE_PROBE_INTERVAL_SECONDS` (default 60s), so
+health polls never call Longbridge themselves.
 
 ### `GET /constituents?etf={ETF}&date={YYYY-MM-DD}` / `?etf={ETF}&from={YYYY-MM-DD}&to={YYYY-MM-DD}`
 

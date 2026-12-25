@@ -35,6 +35,7 @@ def _isolate_env(monkeypatch: pytest.MonkeyPatch) -> None:
 
     for module_name in (
         "app.config.settings",
+        "app.main",
         "app.services.constituents_scheduler",
         "app.services.constituents_service",
         "app.services.market_data_service",
@@ -70,6 +71,7 @@ class FakeSettings:
     longbridge_app_secret: str = "test-app-secret"
     longbridge_access_token: str = "test-access-token"
     longbridge_timeout_seconds: float = 5.0
+    longbridge_probe_interval_seconds: float = 60.0
     longbridge_region_suffix: str = ".US"
     longbridge_region: str = "us"
     data_dir: str = "./data"
@@ -90,3 +92,22 @@ class FakeSettings:
 @pytest.fixture
 def fake_settings() -> FakeSettings:
     return FakeSettings()
+
+
+@pytest.fixture
+def healthy_health(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> FakeSettings:
+    """Make ``GET /health`` return 200: key set, writable dir, healthy probe."""
+    from app import main as main_module
+    from app.services.health import CheckResult
+
+    settings = FakeSettings(polygon_api_key="test-key", data_dir=str(tmp_path))
+    monkeypatch.setattr(main_module, "get_settings", lambda: settings)
+
+    class _HealthyProbe:
+        def check(self) -> CheckResult:
+            return CheckResult(True)
+
+    monkeypatch.setattr(
+        main_module.app.state, "longbridge_probe", _HealthyProbe(), raising=False
+    )
+    return settings

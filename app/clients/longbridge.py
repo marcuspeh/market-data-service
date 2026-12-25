@@ -58,6 +58,18 @@ class LongbridgeClient:
         # Lazy so the service boots without LONGBRIDGE_* credentials.
         self._ctx: Any | None = None
 
+    @property
+    def credentials_configured(self) -> bool:
+        s = self._settings
+        return all(
+            (credential or "").strip()
+            for credential in (
+                s.longbridge_app_key,
+                s.longbridge_app_secret,
+                s.longbridge_access_token,
+            )
+        )
+
     def _ensure_ctx(self) -> Any:
         if self._ctx is None:
             self._ctx = QuoteContext(
@@ -139,6 +151,34 @@ class LongbridgeClient:
                 if not future.done():
                     future.set_result(value)
             return value
+
+    async def probe(self) -> None:
+        """Make a minimal authenticated call to verify the session is healthy.
+
+        Used by the background health probe: any success proves the
+        credentials and endpoint work; errors raise :class:`LongbridgeError`.
+        """
+        if not self.credentials_configured:
+            raise LongbridgeError("Longbridge credentials are not configured")
+        symbol = self._format_symbol("AAPL")
+        timeout = self._settings.longbridge_timeout_seconds
+
+        def _call() -> list[Any]:
+            return self._ensure_ctx().candlesticks(
+                symbol,
+                Period.Day,
+                1,
+                AdjustType.NoAdjust,
+            )
+
+        try:
+            await asyncio.wait_for(asyncio.to_thread(_call), timeout=timeout)
+        except asyncio.TimeoutError as e:
+            raise LongbridgeError(
+                f"Longbridge probe timed out after {timeout}s"
+            ) from e
+        except Exception as e:
+            raise LongbridgeError(f"Longbridge probe failed: {e}") from e
 
     async def fetch_today_bar(self, ticker: str) -> dict[str, Any] | None:
         """Fetch today's single daily bar for ``ticker``; returns None if none yet."""

@@ -57,6 +57,10 @@ class Settings(BaseSettings):
     longbridge_app_secret: str = Field(default="")
     longbridge_access_token: str = Field(default="")
     longbridge_timeout_seconds: float = Field(default=10.0)
+    # How often the background health probe checks the Longbridge session.
+    # /health reports unhealthy when the last probe failed or is older
+    # than three intervals.
+    longbridge_probe_interval_seconds: float = Field(default=60.0, gt=0)
     longbridge_region_suffix: str = Field(default=".US")
     # OpenAPI endpoint region: "us" (default), "hk" or "cn". The SDK picks
     # by your location, which is wrong when the service runs on a host in

@@ -93,6 +93,31 @@ class TestCredentials:
         assert qc.call_count == 1
 
 
+class TestProbe:
+    async def test_missing_credentials_raises(self):
+        settings = Settings(_env_file=None)
+        client = LongbridgeClient(settings)
+        with pytest.raises(LongbridgeError, match="credentials"):
+            await client.probe()
+
+    async def test_probe_calls_minimal_daily_candle(self, fake_settings: FakeSettings):
+        client = _make_client(fake_settings)
+        client._ctx.candlesticks.return_value = []
+
+        await client.probe()
+
+        client._ctx.candlesticks.assert_called_once_with(
+            "AAPL.US", Period.Day, 1, AdjustType.NoAdjust
+        )
+
+    async def test_sdk_error_is_wrapped(self, fake_settings: FakeSettings):
+        client = _make_client(fake_settings)
+        client._ctx.candlesticks.side_effect = RuntimeError("transport down")
+
+        with pytest.raises(LongbridgeError, match="probe failed: transport down"):
+            await client.probe()
+
+
 class TestUncachedPath:
     async def test_returns_last_bar(self, fake_settings: FakeSettings):
         client = _make_client(fake_settings)

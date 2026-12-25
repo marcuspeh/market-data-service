@@ -19,7 +19,7 @@ async def test_large_response_is_gzipped_when_accepted():
     assert response.json()["info"]["title"] == "Market Data Service"
 
 
-async def test_small_response_is_not_gzipped():
+async def test_small_response_is_not_gzipped(healthy_health):
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=main_module.app),
         base_url="http://test",

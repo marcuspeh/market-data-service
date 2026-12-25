@@ -32,8 +32,23 @@ class _StubScheduler:
         self.closed = True
 
 
+class _StubProbe(_StubScheduler):
+    def check(self):
+        from app.services.health import CheckResult
+
+        return CheckResult(True)
+
+
+def _stub_probe(monkeypatch: pytest.MonkeyPatch) -> _StubProbe:
+    """Replace the Longbridge probe so tests never hit the network."""
+    probe = _StubProbe()
+    monkeypatch.setattr(main_module, "LongbridgeProbe", lambda: probe)
+    return probe
+
+
 def test_a_failing_scheduler_does_not_strand_the_other_pools(
     monkeypatch: pytest.MonkeyPatch,
+    healthy_health,
 ):
     failing = _StubScheduler(fail_on_stop=True)
     healthy = _StubScheduler()
@@ -41,6 +56,7 @@ def test_a_failing_scheduler_does_not_strand_the_other_pools(
 
     monkeypatch.setattr(main_module, "ConstituentsScheduler", lambda: failing)
     monkeypatch.setattr(main_module, "ReconcileScheduler", lambda: healthy)
+    probe = _stub_probe(monkeypatch)
 
     async def _fake_close() -> None:
         released.append("api")
@@ -55,11 +71,14 @@ def test_a_failing_scheduler_does_not_strand_the_other_pools(
     assert failing.stopped
     assert healthy.stopped
     assert healthy.closed
+    assert probe.stopped
+    assert probe.closed
     assert released == ["api"]
 
 
 def test_a_scheduler_that_fails_to_stop_still_releases_its_pool(
     monkeypatch: pytest.MonkeyPatch,
+    healthy_health,
 ):
     """``stop()`` and ``aclose()`` are guarded separately.
 
@@ -70,6 +89,7 @@ def test_a_scheduler_that_fails_to_stop_still_releases_its_pool(
 
     monkeypatch.setattr(main_module, "ConstituentsScheduler", lambda: failing)
     monkeypatch.setattr(main_module, "ReconcileScheduler", lambda: None)
+    _stub_probe(monkeypatch)
 
     async def _fake_close() -> None:
         pass
