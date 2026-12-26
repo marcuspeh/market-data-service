@@ -83,10 +83,14 @@ class IntradayBarsService:
 
     async def aclose(self) -> None:
         """Release the upstream connections this service holds."""
-        try:
-            await self._polygon.aclose()
-        except Exception as e:  # noqa: BLE001 — shutdown must not raise
-            log.warn("Closing the upstream client failed: %s", e)
+        for name, upstream in (
+            ("Polygon", self._polygon),
+            ("Longbridge", self._longbridge),
+        ):
+            try:
+                await upstream.aclose()
+            except Exception as e:  # noqa: BLE001 — shutdown must not raise
+                log.warn("Closing the %s client failed: %s", name, e)
 
     async def get_bars(
         self,
@@ -321,6 +325,12 @@ class IntradayBarsService:
             fetched = {ny_from_ts(int(bar["t"])) for bar in kept}
             confirmed.update(s for s in span if s not in fetched)
 
+        now = time.monotonic()
+        self._empty_sessions = {
+            key: entry
+            for key, entry in self._empty_sessions.items()
+            if now - entry[0] < EMPTY_SESSION_TTL_SECONDS
+        }
         self._empty_sessions[(ticker, interval)] = (
             stamp,
             frozenset(known_empty | confirmed),

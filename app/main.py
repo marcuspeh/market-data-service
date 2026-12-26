@@ -5,8 +5,9 @@ from starlette.middleware.gzip import GZipMiddleware
 
 from app.api.constituents import router as constituents_router
 from app.api.market_calendar import router as market_calendar_router
-from app.api.market_data import aclose as close_market_data_api
 from app.api.market_data import router as market_data_router
+from app.clients.longbridge import LongbridgeClient
+from app.clients.polygon import PolygonClient
 from app.config.settings import get_settings
 from app.logging_setup import client, setup_logging, shutdown_logging
 from app.middleware.access_log import AccessLogMiddleware
@@ -18,6 +19,8 @@ from app.services.health import (
     check_cache_dir_writable,
     check_polygon_key,
 )
+from app.services.intraday_bars_service import IntradayBarsService
+from app.services.market_data_service import MarketDataService
 from app.services.reconcile_scheduler import ReconcileScheduler
 
 setup_logging()
@@ -30,22 +33,39 @@ async def lifespan(app: FastAPI):
     reconcile_scheduler: ReconcileScheduler | None = None
     longbridge_probe: LongbridgeProbe | None = None
     app.state.longbridge_probe = None
+
+    settings = get_settings()
+    polygon = PolygonClient(settings)
+    longbridge = LongbridgeClient(settings)
+    market_data = MarketDataService(
+        settings, polygon=polygon, longbridge=longbridge
+    )
+    intraday = IntradayBarsService(
+        settings, daily=market_data, polygon=polygon, longbridge=longbridge
+    )
+    app.state.polygon_client = polygon
+    app.state.longbridge_client = longbridge
+    app.state.market_data_service = market_data
+    app.state.intraday_bars_service = intraday
+
     try:
-        scheduler = ConstituentsScheduler()
+        scheduler = ConstituentsScheduler(market_data_service=market_data)
         scheduler.start()
         log.info("Constituents scheduler started")
     except Exception as e:  # noqa: BLE001 — defensive top-level
         log.error("Failed to start constituents scheduler: %s", e)
 
     try:
-        reconcile_scheduler = ReconcileScheduler()
+        reconcile_scheduler = ReconcileScheduler(
+            market_data_service=market_data
+        )
         reconcile_scheduler.start()
         log.info("Reconciliation scheduler started")
     except Exception as e:  # noqa: BLE001 — defensive top-level
         log.error("Failed to start reconciliation scheduler: %s", e)
 
     try:
-        longbridge_probe = LongbridgeProbe()
+        longbridge_probe = LongbridgeProbe(settings, longbridge)
         longbridge_probe.start()
         app.state.longbridge_probe = longbridge_probe
     except Exception as e:  # noqa: BLE001 — defensive top-level
@@ -60,6 +80,21 @@ async def lifespan(app: FastAPI):
         shutdown_logging()
 
 
+async def close_market_data_api() -> None:
+    """Release the shared upstream clients built at startup."""
+    for label, attribute in (
+        ("Polygon client", "polygon_client"),
+        ("Longbridge client", "longbridge_client"),
+    ):
+        client = getattr(app.state, attribute, None)
+        if client is None:
+            continue
+        try:
+            await client.aclose()
+        except Exception as e:  # noqa: BLE001 — shutdown must not raise
+            log.error("Closing the %s failed: %s", label, e)
+
+
 async def _release(
     scheduler: ConstituentsScheduler | None,
     reconcile_scheduler: ReconcileScheduler | None,
@@ -67,20 +102,34 @@ async def _release(
 ) -> None:
     """Stop the schedulers and release the upstream HTTP connections.
 
-    Each step is guarded independently: one failure — a scheduler that
-    never started, say — must not strand the other connection pools.
+    Every scheduler and the probe stop first, so no job can make a new
+    upstream call while the shared clients are being closed. Each step
+    is guarded independently: one failure — a scheduler that never
+    started, say — must not strand the other connection pools.
     """
-    steps = (
-        ("constituents scheduler", lambda: _close_scheduler(scheduler)),
-        ("reconciliation scheduler", lambda: _close_scheduler(reconcile_scheduler)),
-        ("Longbridge health probe", lambda: _close_scheduler(longbridge_probe)),
-        ("market data API", close_market_data_api),
+    schedulers = (
+        ("constituents scheduler", scheduler),
+        ("reconciliation scheduler", reconcile_scheduler),
+        ("Longbridge health probe", longbridge_probe),
     )
-    for label, step in steps:
+    for label, owned in schedulers:
+        if owned is None:
+            continue
         try:
-            await step()
+            owned.stop()
+        except Exception as e:  # noqa: BLE001 — shutdown must not raise
+            log.error("Stopping the %s failed: %s", label, e)
+    for label, owned in schedulers:
+        if owned is None:
+            continue
+        try:
+            await owned.aclose()
         except Exception as e:  # noqa: BLE001 — shutdown must not raise
             log.error("Releasing the %s failed: %s", label, e)
+    try:
+        await close_market_data_api()
+    except Exception as e:  # noqa: BLE001 — shutdown must not raise
+        log.error("Releasing the market data API failed: %s", e)
 
 
 async def _close_scheduler(scheduler) -> None:

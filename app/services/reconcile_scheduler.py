@@ -40,6 +40,7 @@ class ReconcileScheduler:
 
     def __init__(self, market_data_service: MarketDataService | None = None) -> None:
         settings = get_settings()
+        self._owns_market_data = market_data_service is None
         self._market_data = market_data_service or MarketDataService(settings)
         self._scheduler = AsyncIOScheduler(timezone=str(NY_TZ))
         self._started = False
@@ -63,8 +64,14 @@ class ReconcileScheduler:
         log.info("Reconciliation scheduler stopped")
 
     async def aclose(self) -> None:
-        """Release the upstream connections held by the scheduler's service."""
-        await self._market_data.aclose()
+        """Release the upstream connections this scheduler owns.
+
+        A service injected by the app lifespan is shared and closed by
+        the lifespan; closing it here would tear the pools down from
+        under the other users.
+        """
+        if self._owns_market_data:
+            await self._market_data.aclose()
 
     def _schedule_next_run(self) -> None:
         """Arm the weekly cron trigger."""

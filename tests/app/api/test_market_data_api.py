@@ -12,7 +12,6 @@ import httpx
 import pytest
 from fastapi import FastAPI
 
-from app.api import market_data as market_data_api
 from app.api.market_data import router
 from app.api.schemas import build_bars_response
 from app.clients.polygon import PolygonError
@@ -94,16 +93,16 @@ class FakeIntradayService:
 
 
 @pytest.fixture
-def daily_service(monkeypatch: pytest.MonkeyPatch) -> FakeDailyService:
+def daily_service(app: FastAPI) -> FakeDailyService:
     fake = FakeDailyService()
-    monkeypatch.setattr(market_data_api, "_service", fake)
+    app.state.market_data_service = fake
     return fake
 
 
 @pytest.fixture
-def intraday_service(monkeypatch: pytest.MonkeyPatch) -> FakeIntradayService:
+def intraday_service(app: FastAPI) -> FakeIntradayService:
     fake = FakeIntradayService()
-    monkeypatch.setattr(market_data_api, "_intraday_service", fake)
+    app.state.intraday_bars_service = fake
     return fake
 
 
@@ -208,6 +207,35 @@ async def test_unadjusted_intraday_uses_the_intraday_service(
     assert daily_service.calls == []
     assert len(intraday_service.calls) == 1
     assert intraday_service.calls[0]["adjusted"] is False
+
+
+async def test_traversal_ticker_is_rejected_before_any_service_call(
+    client: httpx.AsyncClient,
+    daily_service: FakeDailyService,
+    intraday_service: FakeIntradayService,
+):
+    response = await client.get(
+        "/market-data/%2E%2E",
+        params={"from": "2026-11-01", "to": "2026-11-13"},
+    )
+
+    assert response.status_code == 400
+    assert "invalid ticker symbol" in response.json()["detail"]
+    assert daily_service.calls == []
+    assert intraday_service.calls == []
+
+
+async def test_dotted_traversal_ticker_is_rejected(
+    client: httpx.AsyncClient,
+    daily_service: FakeDailyService,
+):
+    response = await client.get(
+        "/market-data/AAPL..",
+        params={"from": "2026-11-01", "to": "2026-11-13"},
+    )
+
+    assert response.status_code == 400
+    assert daily_service.calls == []
 
 
 async def test_non_boolean_adjusted_is_rejected(

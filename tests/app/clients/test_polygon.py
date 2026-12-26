@@ -23,9 +23,15 @@ def _ok_response(payload: dict) -> httpx.Response:
     return httpx.Response(200, json=payload, request=request)
 
 
-def _error_response(status_code: int, payload: dict | None = None) -> httpx.Response:
+def _error_response(
+    status_code: int,
+    payload: dict | None = None,
+    headers: dict[str, str] | None = None,
+) -> httpx.Response:
     request = httpx.Request("GET", "https://api.polygon.io/v2/aggs/ticker/X/range/1/day/a/b")
-    return httpx.Response(status_code, json=payload or {}, request=request)
+    return httpx.Response(
+        status_code, json=payload or {}, headers=headers, request=request
+    )
 
 
 class TestUrlConstruction:
@@ -160,6 +166,131 @@ class TestResponseHandling:
                 await client.fetch_daily_bars(
                     "AAPL", date(2026, 7, 1), date(2026, 7, 2)
                 )
+
+
+class TestRetries:
+    async def test_retries_429_and_honours_retry_after(
+        self, client: PolygonClient, monkeypatch: pytest.MonkeyPatch
+    ):
+        sleeps: list[float] = []
+
+        async def fake_sleep(delay: float) -> None:
+            sleeps.append(delay)
+
+        monkeypatch.setattr("app.clients.polygon.asyncio.sleep", fake_sleep)
+        responses = iter(
+            [
+                _error_response(429, headers={"Retry-After": "2"}),
+                _ok_response({"status": "OK", "results": [{"t": 1}]}),
+            ]
+        )
+
+        async def fake_get(self, url, **kwargs):
+            return next(responses)
+
+        with patch.object(httpx.AsyncClient, "get", fake_get):
+            result = await client.fetch_daily_bars(
+                "AAPL", date(2026, 7, 1), date(2026, 7, 2)
+            )
+
+        assert result == [{"t": 1}]
+        assert sleeps == [2.0]
+
+    async def test_transient_5xx_uses_exponential_backoff(
+        self, client: PolygonClient, monkeypatch: pytest.MonkeyPatch
+    ):
+        sleeps: list[float] = []
+
+        async def fake_sleep(delay: float) -> None:
+            sleeps.append(delay)
+
+        monkeypatch.setattr("app.clients.polygon.asyncio.sleep", fake_sleep)
+        responses = iter(
+            [
+                _error_response(503),
+                _error_response(503),
+                _error_response(503),
+                _ok_response({"status": "OK", "results": [{"t": 1}]}),
+            ]
+        )
+
+        async def fake_get(self, url, **kwargs):
+            return next(responses)
+
+        with patch.object(httpx.AsyncClient, "get", fake_get):
+            result = await client.fetch_daily_bars(
+                "AAPL", date(2026, 7, 1), date(2026, 7, 2)
+            )
+
+        assert result == [{"t": 1}]
+        assert sleeps == [0.5, 1.0, 2.0]
+
+    async def test_non_finite_retry_after_falls_back_to_backoff(
+        self, client: PolygonClient, monkeypatch: pytest.MonkeyPatch
+    ):
+        sleeps: list[float] = []
+
+        async def fake_sleep(delay: float) -> None:
+            sleeps.append(delay)
+
+        monkeypatch.setattr("app.clients.polygon.asyncio.sleep", fake_sleep)
+        responses = iter(
+            [
+                _error_response(429, headers={"Retry-After": "NaN"}),
+                _ok_response({"status": "OK", "results": [{"t": 1}]}),
+            ]
+        )
+
+        async def fake_get(self, url, **kwargs):
+            return next(responses)
+
+        with patch.object(httpx.AsyncClient, "get", fake_get):
+            result = await client.fetch_daily_bars(
+                "AAPL", date(2026, 7, 1), date(2026, 7, 2)
+            )
+
+        assert result == [{"t": 1}]
+        assert sleeps == [0.5]
+
+    async def test_gives_up_after_max_retries(
+        self, client: PolygonClient, monkeypatch: pytest.MonkeyPatch
+    ):
+        async def fake_sleep(delay: float) -> None:
+            pass
+
+        monkeypatch.setattr("app.clients.polygon.asyncio.sleep", fake_sleep)
+        mock_get = AsyncMock(
+            return_value=_error_response(
+                429, headers={"Retry-After": "0"}
+            )
+        )
+
+        with patch.object(httpx.AsyncClient, "get", mock_get):
+            with pytest.raises(PolygonError, match="HTTP 429"):
+                await client.fetch_daily_bars(
+                    "AAPL", date(2026, 7, 1), date(2026, 7, 2)
+                )
+
+        from app.clients.polygon import MAX_RETRIES
+
+        assert mock_get.call_count == MAX_RETRIES + 1
+
+    async def test_client_errors_are_not_retried(
+        self, client: PolygonClient, monkeypatch: pytest.MonkeyPatch
+    ):
+        async def fake_sleep(delay: float) -> None:
+            raise AssertionError("401 must not be retried")
+
+        monkeypatch.setattr("app.clients.polygon.asyncio.sleep", fake_sleep)
+        mock_get = AsyncMock(return_value=_error_response(401))
+
+        with patch.object(httpx.AsyncClient, "get", mock_get):
+            with pytest.raises(PolygonError, match="HTTP 401"):
+                await client.fetch_daily_bars(
+                    "AAPL", date(2026, 7, 1), date(2026, 7, 2)
+                )
+
+        assert mock_get.call_count == 1
 
 
 class TestPagination:

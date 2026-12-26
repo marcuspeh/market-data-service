@@ -1,4 +1,7 @@
-from datetime import date
+import asyncio
+import math
+from datetime import date, datetime, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any
 
 import httpx
@@ -8,6 +11,16 @@ from app.logging_setup import client
 from app.services.intervals import Interval
 
 log = client()
+
+#: HTTP statuses that are worth retrying: rate limiting and upstream
+#: transient failures. Client errors (401/403/404, ...) fail immediately.
+RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
+#: Retries after the first attempt.
+MAX_RETRIES = 3
+#: First backoff delay; doubles on each subsequent retry.
+BACKOFF_BASE_SECONDS = 0.5
+#: Upper bound on any single wait, including a server ``Retry-After``.
+MAX_RETRY_DELAY_SECONDS = 60.0
 
 
 class PolygonError(RuntimeError):
@@ -178,18 +191,39 @@ class PolygonClient:
             kwargs: dict[str, Any] = {"params": params, "headers": headers}
             if timeout is not None:
                 kwargs["timeout"] = timeout
-            try:
-                resp = await client.get(url, **kwargs)
-                resp.raise_for_status()
-            except httpx.HTTPStatusError as e:
-                raise PolygonError(
-                    f"Polygon HTTP {e.response.status_code} for {ticker}: "
-                    f"{e.response.text}"
-                ) from e
-            except httpx.HTTPError as e:
-                raise PolygonError(
-                    f"Polygon request for {ticker} failed: {e}"
-                ) from e
+            attempt = 0
+            while True:
+                try:
+                    resp = await client.get(url, **kwargs)
+                except httpx.HTTPError as e:
+                    raise PolygonError(
+                        f"Polygon request for {ticker} failed: {e}"
+                    ) from e
+                if (
+                    resp.status_code in RETRYABLE_STATUS_CODES
+                    and attempt < MAX_RETRIES
+                ):
+                    delay = self._retry_delay(attempt, resp)
+                    log.warn(
+                        "Polygon HTTP %d for %s; retrying in %.1fs "
+                        "(attempt %d/%d)",
+                        resp.status_code,
+                        ticker,
+                        delay,
+                        attempt + 1,
+                        MAX_RETRIES,
+                    )
+                    attempt += 1
+                    await asyncio.sleep(delay)
+                    continue
+                try:
+                    resp.raise_for_status()
+                except httpx.HTTPStatusError as e:
+                    raise PolygonError(
+                        f"Polygon HTTP {e.response.status_code} for {ticker}: "
+                        f"{e.response.text}"
+                    ) from e
+                break
             payload = resp.json()
 
             status = payload.get("status")
@@ -215,3 +249,35 @@ class PolygonClient:
                 url = ""
 
         return results
+
+    @staticmethod
+    def _retry_delay(attempt: int, response: httpx.Response) -> float:
+        """Seconds to wait before retrying ``response``.
+
+        Honours ``Retry-After`` when present (seconds or HTTP-date) and
+        falls back to exponential backoff otherwise. Every delay is
+        capped so a bad header cannot stall the worker indefinitely.
+        """
+        retry_after = response.headers.get("Retry-After")
+        if retry_after is not None:
+            delay: float | None = None
+            try:
+                delay = float(retry_after)
+            except ValueError:
+                try:
+                    when = parsedate_to_datetime(retry_after)
+                except (TypeError, ValueError):
+                    when = None
+                if when is not None:
+                    if when.tzinfo is None:
+                        when = when.replace(tzinfo=timezone.utc)
+                    delay = max(
+                        0.0,
+                        (when - datetime.now(timezone.utc)).total_seconds(),
+                    )
+            if delay is not None and math.isfinite(delay):
+                return min(max(delay, 0.0), MAX_RETRY_DELAY_SECONDS)
+        return min(
+            BACKOFF_BASE_SECONDS * (2 ** attempt),
+            MAX_RETRY_DELAY_SECONDS,
+        )

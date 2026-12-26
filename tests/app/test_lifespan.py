@@ -42,8 +42,69 @@ class _StubProbe(_StubScheduler):
 def _stub_probe(monkeypatch: pytest.MonkeyPatch) -> _StubProbe:
     """Replace the Longbridge probe so tests never hit the network."""
     probe = _StubProbe()
-    monkeypatch.setattr(main_module, "LongbridgeProbe", lambda: probe)
+    monkeypatch.setattr(
+        main_module, "LongbridgeProbe", lambda *args, **kwargs: probe
+    )
     return probe
+
+
+def test_lifespan_shares_one_set_of_upstream_services(
+    monkeypatch: pytest.MonkeyPatch,
+    healthy_health,
+):
+    """One Polygon client, one Longbridge client and one MarketDataService.
+
+    The API, the intraday service, both schedulers and the health probe
+    must all use the same instances, so there is a single connection pool
+    and a single set of TTL caches per upstream.
+    """
+    captured: dict[str, object] = {}
+
+    class StubPolygon:
+        def __init__(self, settings) -> None:
+            self.closed = False
+
+        async def aclose(self) -> None:
+            self.closed = True
+
+    class StubLongbridge(StubPolygon):
+        pass
+
+    monkeypatch.setattr(main_module, "PolygonClient", StubPolygon)
+    monkeypatch.setattr(main_module, "LongbridgeClient", StubLongbridge)
+
+    def constituents_factory(market_data_service=None):
+        captured["constituents"] = market_data_service
+        return _StubScheduler()
+
+    def reconcile_factory(market_data_service=None):
+        captured["reconcile"] = market_data_service
+        return _StubScheduler()
+
+    def probe_factory(settings, client):
+        captured["probe"] = client
+        return _StubProbe()
+
+    monkeypatch.setattr(
+        main_module, "ConstituentsScheduler", constituents_factory
+    )
+    monkeypatch.setattr(main_module, "ReconcileScheduler", reconcile_factory)
+    monkeypatch.setattr(main_module, "LongbridgeProbe", probe_factory)
+
+    with TestClient(main_module.app) as client:
+        assert client.get("/health").status_code == 200
+        state = main_module.app.state
+        assert captured["constituents"] is state.market_data_service
+        assert captured["reconcile"] is state.market_data_service
+        assert captured["probe"] is state.longbridge_client
+        assert state.intraday_bars_service._daily is state.market_data_service
+        assert state.market_data_service._polygon is state.polygon_client
+        assert state.intraday_bars_service._polygon is state.polygon_client
+        assert state.market_data_service._longbridge is state.longbridge_client
+        assert state.intraday_bars_service._longbridge is state.longbridge_client
+
+    assert state.polygon_client.closed
+    assert state.longbridge_client.closed
 
 
 def test_a_failing_scheduler_does_not_strand_the_other_pools(
@@ -54,8 +115,12 @@ def test_a_failing_scheduler_does_not_strand_the_other_pools(
     healthy = _StubScheduler()
     released: list[str] = []
 
-    monkeypatch.setattr(main_module, "ConstituentsScheduler", lambda: failing)
-    monkeypatch.setattr(main_module, "ReconcileScheduler", lambda: healthy)
+    monkeypatch.setattr(
+        main_module, "ConstituentsScheduler", lambda *args, **kwargs: failing
+    )
+    monkeypatch.setattr(
+        main_module, "ReconcileScheduler", lambda *args, **kwargs: healthy
+    )
     probe = _stub_probe(monkeypatch)
 
     async def _fake_close() -> None:
@@ -87,8 +152,12 @@ def test_a_scheduler_that_fails_to_stop_still_releases_its_pool(
     """
     failing = _StubScheduler(fail_on_stop=True)
 
-    monkeypatch.setattr(main_module, "ConstituentsScheduler", lambda: failing)
-    monkeypatch.setattr(main_module, "ReconcileScheduler", lambda: None)
+    monkeypatch.setattr(
+        main_module, "ConstituentsScheduler", lambda *args, **kwargs: failing
+    )
+    monkeypatch.setattr(
+        main_module, "ReconcileScheduler", lambda *args, **kwargs: None
+    )
     _stub_probe(monkeypatch)
 
     async def _fake_close() -> None:

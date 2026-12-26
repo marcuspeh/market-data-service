@@ -209,6 +209,40 @@ class TestTtlCache:
         assert call_count == 1
 
 
+class TestCachePruning:
+    async def test_expired_entries_are_pruned_when_a_new_one_is_stored(
+        self, fake_settings: FakeSettings
+    ):
+        client = _make_client(fake_settings, ttl=60.0)
+
+        async def fake_run(self: LongbridgeClient, ticker: str) -> dict[str, Any]:
+            return _bar(timestamp=1)
+
+        client._fetch_today_bar_uncached = fake_run.__get__(client)  # type: ignore[method-assign]
+        client._cache[("OLD", date(2026, 1, 1))] = ("stale", 0.0)
+        client._cache[("FRESH", date(2026, 1, 1))] = ("fresh", 1e18)
+
+        await client.fetch_today_bar("AAPL")
+
+        assert ("OLD", date(2026, 1, 1)) not in client._cache
+        assert ("FRESH", date(2026, 1, 1)) in client._cache
+        assert ("AAPL", LongbridgeClient._today_ny()) in client._cache
+
+
+class TestShutdown:
+    async def test_aclose_drops_the_quote_context(
+        self, fake_settings: FakeSettings
+    ):
+        client = _make_client(fake_settings)
+        await client.aclose()
+        assert client._ctx is None
+
+    async def test_aclose_is_a_no_op_before_any_call(
+        self, fake_settings: FakeSettings
+    ):
+        await LongbridgeClient(fake_settings).aclose()
+
+
 class TestSingleFlight:
     async def test_concurrent_calls_collapse_to_one_request(
         self, fake_settings: FakeSettings

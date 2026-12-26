@@ -145,10 +145,14 @@ class MarketDataService:
 
     async def aclose(self) -> None:
         """Release the upstream connections this service holds."""
-        try:
-            await self._polygon.aclose()
-        except Exception as e:  # noqa: BLE001 — shutdown must not raise
-            log.warn("Closing the upstream client failed: %s", e)
+        for name, upstream in (
+            ("Polygon", self._polygon),
+            ("Longbridge", self._longbridge),
+        ):
+            try:
+                await upstream.aclose()
+            except Exception as e:  # noqa: BLE001 — shutdown must not raise
+                log.warn("Closing the %s client failed: %s", name, e)
 
     async def resolve_history(
         self,

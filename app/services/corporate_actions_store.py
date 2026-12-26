@@ -28,6 +28,7 @@ import pandas as pd
 
 from app.logging_setup import client
 from app.services.parquet_io import file_lock, write_parquet_atomic
+from app.symbols import normalise_symbol
 
 log = client()
 
@@ -45,7 +46,7 @@ class CorporateActionsStore:
         self._base_dir = Path(base_dir)
 
     def path_for(self, ticker: str) -> Path:
-        return self._base_dir / f"{ticker.upper()}.parquet"
+        return self._base_dir / f"{normalise_symbol(ticker)}.parquet"
 
     def read(
         self, ticker: str, start: date, end: date

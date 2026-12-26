@@ -145,12 +145,27 @@ class LongbridgeClient:
                     future.exception()
             raise
         else:
+            stored_at = time.monotonic()
             with self._lock:
-                self._cache[key] = (value, now + self._cache_ttl_seconds)
+                expired = [
+                    cached_key
+                    for cached_key, (_, expires_at) in self._cache.items()
+                    if expires_at <= stored_at
+                ]
+                for cached_key in expired:
+                    self._cache.pop(cached_key, None)
+                self._cache[key] = (
+                    value,
+                    stored_at + self._cache_ttl_seconds,
+                )
                 self._inflight.pop(key, None)
                 if not future.done():
                     future.set_result(value)
             return value
+
+    async def aclose(self) -> None:
+        """Drop the QuoteContext so its session can be released."""
+        self._ctx = None
 
     async def probe(self) -> None:
         """Make a minimal authenticated call to verify the session is healthy.

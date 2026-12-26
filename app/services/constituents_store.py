@@ -27,6 +27,7 @@ import pandas as pd
 
 from app.logging_setup import client
 from app.services.parquet_io import file_lock, write_parquet_atomic
+from app.symbols import normalise_symbol
 
 log = client()
 
@@ -47,7 +48,7 @@ class ConstituentsStore:
         self._base_dir = Path(base_dir)
 
     def path_for(self, symbol: str, year: int) -> Path:
-        return self._base_dir / symbol.upper() / f"{year}.parquet"
+        return self._base_dir / normalise_symbol(symbol) / f"{year}.parquet"
 
     def _years_for_range(self, start: date, end: date) -> list[int]:
         if end < start:
@@ -55,7 +56,7 @@ class ConstituentsStore:
         return list(range(start.year, end.year + 1))
 
     def list_years(self, symbol: str) -> list[int]:
-        ticker_dir = self._base_dir / symbol.upper()
+        ticker_dir = self._base_dir / normalise_symbol(symbol)
         if not ticker_dir.exists():
             return []
         return sorted(
@@ -115,7 +116,7 @@ class ConstituentsStore:
         return out
 
     def list_snapshot_dates(self, symbol: str) -> list[date]:
-        ticker_dir = self._base_dir / symbol.upper()
+        ticker_dir = self._base_dir / normalise_symbol(symbol)
         if not ticker_dir.exists():
             return []
         dates: set[date] = set()

@@ -45,6 +45,7 @@ from app.config.settings import ny_from_ts
 from app.logging_setup import client
 from app.services.intervals import Interval, bar_close_ms
 from app.services.parquet_io import file_lock, write_parquet_atomic
+from app.symbols import normalise_symbol
 
 log = client()
 
@@ -87,11 +88,16 @@ class IntradayBarsStore:
 
     def path_for(self, ticker: str, interval: Interval, month: str) -> Path:
         """The parquet file holding ``month`` (``"YYYY-MM"``) of a ticker."""
-        return self._base_dir / ticker.upper() / str(interval) / f"{month}.parquet"
+        return (
+            self._base_dir
+            / normalise_symbol(ticker)
+            / str(interval)
+            / f"{month}.parquet"
+        )
 
     def list_months(self, ticker: str, interval: Interval) -> list[str]:
         """The ``"YYYY-MM"`` months cached for a ticker, ascending."""
-        interval_dir = self._base_dir / ticker.upper() / str(interval)
+        interval_dir = self._base_dir / normalise_symbol(ticker) / str(interval)
         if not interval_dir.exists():
             return []
         return sorted(
@@ -195,7 +201,8 @@ class IntradayBarsStore:
 
         Returns the number of files deleted.
         """
-        ticker_dir = self._base_dir / ticker.upper()
+        ticker = normalise_symbol(ticker)
+        ticker_dir = self._base_dir / ticker
         if not ticker_dir.exists():
             return 0
 
@@ -210,7 +217,7 @@ class IntradayBarsStore:
         if not any(ticker_dir.iterdir()):
             ticker_dir.rmdir()
 
-        log.info("Deleted %d cached file(s) for %s", removed, ticker.upper())
+        log.info("Deleted %d cached file(s) for %s", removed, ticker)
         return removed
 
     def _write_month(

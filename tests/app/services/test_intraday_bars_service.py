@@ -1,6 +1,7 @@
 """Tests for the intraday read path against real parquet stores."""
 from __future__ import annotations
 
+import time
 from datetime import UTC, date, datetime, timedelta
 from itertools import pairwise
 from pathlib import Path
@@ -13,7 +14,10 @@ from app.clients.polygon import PolygonError
 from app.config.settings import NY_TZ, Settings
 from app.services.corporate_actions_store import CorporateActionsStore
 from app.services.intervals import Interval
-from app.services.intraday_bars_service import IntradayBarsService
+from app.services.intraday_bars_service import (
+    EMPTY_SESSION_TTL_SECONDS,
+    IntradayBarsService,
+)
 from app.services.intraday_bars_store import IntradayBarsStore
 from app.services.market_bars_store import MarketBarsStore
 from app.services.market_calendar import MarketCalendar
@@ -475,6 +479,46 @@ class TestConfirmedEmpty:
         await service.get_bars("AAPL", start, end, Interval.MIN_5)
 
         assert intraday_polygon.fetch_intraday_bars.call_count == 2
+
+
+class TestEmptySessionCachePruning:
+    async def test_stale_entries_are_pruned_on_write(
+        self,
+        service: IntradayBarsService,
+        intraday_polygon: MagicMock,
+    ):
+        start = TODAY - timedelta(days=6)
+        end = TODAY - timedelta(days=2)
+        stale_at = time.monotonic() - EMPTY_SESSION_TTL_SECONDS - 1.0
+        service._empty_sessions[("OLD", Interval.MIN_1)] = (
+            stale_at,
+            frozenset(),
+        )
+        fresh_at = time.monotonic()
+        service._empty_sessions[("FRESH", Interval.MIN_1)] = (
+            fresh_at,
+            frozenset(),
+        )
+
+        await service.get_bars("AAPL", start, end, Interval.MIN_5)
+
+        assert ("FRESH", Interval.MIN_1) in service._empty_sessions
+
+        assert ("OLD", Interval.MIN_1) not in service._empty_sessions
+        assert ("AAPL", Interval.MIN_5) in service._empty_sessions
+
+    async def test_aclose_closes_both_upstream_clients(
+        self, service: IntradayBarsService
+    ):
+        service._polygon = MagicMock()
+        service._longbridge = MagicMock()
+        service._polygon.aclose = AsyncMock()
+        service._longbridge.aclose = AsyncMock()
+
+        await service.aclose()
+
+        service._polygon.aclose.assert_awaited_once()
+        service._longbridge.aclose.assert_awaited_once()
 
 
 class TestRegularHours:

@@ -92,16 +92,16 @@ class FakeIntradayService:
 
 
 @pytest.fixture
-def service(monkeypatch: pytest.MonkeyPatch) -> FakeService:
+def service(app: FastAPI) -> FakeService:
     fake = FakeService()
-    monkeypatch.setattr(market_data_api, "_service", fake)
+    app.state.market_data_service = fake
     return fake
 
 
 @pytest.fixture
-def intraday_service(monkeypatch: pytest.MonkeyPatch) -> FakeIntradayService:
+def intraday_service(app: FastAPI) -> FakeIntradayService:
     fake = FakeIntradayService()
-    monkeypatch.setattr(market_data_api, "_intraday_service", fake)
+    app.state.intraday_bars_service = fake
     return fake
 
 
@@ -207,6 +207,53 @@ async def test_batch_rejects_an_empty_symbol_list(client: httpx.AsyncClient):
     )
 
     assert response.status_code == 422
+
+
+async def test_batch_reports_a_path_traversal_symbol_as_an_error(
+    client: httpx.AsyncClient,
+    service: FakeService,
+    intraday_service: FakeIntradayService,
+):
+    response = await client.post(
+        "/market-data/batch",
+        json={
+            "symbols": ["AAPL", "../etc"],
+            "from": "2026-11-01",
+            "to": "2026-11-13",
+        },
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert [r["ticker"] for r in body["results"]] == ["AAPL"]
+    assert body["errors"][0]["ticker"] == "../etc"
+    assert body["errors"][0]["status_code"] == 400
+    assert "invalid ticker symbol" in body["errors"][0]["detail"]
+    assert service.calls[0][0] == ["AAPL"]
+    assert intraday_service.calls == []
+
+
+async def test_batch_with_only_invalid_symbols_fetches_nothing(
+    client: httpx.AsyncClient,
+    service: FakeService,
+    intraday_service: FakeIntradayService,
+):
+    response = await client.post(
+        "/market-data/batch",
+        json={
+            "symbols": ["../etc"],
+            "from": "2026-11-01",
+            "to": "2026-11-13",
+        },
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["results"] == []
+    assert body["errors"][0]["ticker"] == "../etc"
+    assert body["errors"][0]["status_code"] == 400
+    assert service.calls == []
+    assert intraday_service.calls == []
 
 
 async def test_batch_rejects_a_missing_window(client: httpx.AsyncClient):

@@ -42,6 +42,13 @@ def store(tmp_path: Path) -> IntradayBarsStore:
 
 
 class TestLayout:
+    @pytest.mark.parametrize("bad", ["..", "../etc", "AA/BB", "AAPL.."])
+    def test_path_for_rejects_traversal(
+        self, store: IntradayBarsStore, bad: str
+    ):
+        with pytest.raises(ValueError, match="invalid ticker"):
+            store.path_for(bad, Interval.MIN_5, "2024-06")
+
     def test_path_for(self, store: IntradayBarsStore):
         p = store.path_for("aapl", Interval.MIN_5, "2024-06")
         assert p.name == "2024-06.parquet"

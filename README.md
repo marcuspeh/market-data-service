@@ -439,6 +439,8 @@ status the single-symbol endpoint would have returned:
 ```
 
 `results` and `errors` together account for every requested symbol.
+A malformed symbol is reported in `errors` with `status_code` 400
+before any upstream call is made.
 
 The bar cap is enforced per symbol: a symbol whose window is over the
 cap is reported in `errors` with `status_code` 400, not as a failed

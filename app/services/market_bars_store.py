@@ -45,6 +45,7 @@ import pandas as pd
 from app.config.settings import ny_from_ts
 from app.logging_setup import client
 from app.services.parquet_io import file_lock, write_parquet_atomic
+from app.symbols import normalise_symbol
 
 log = client()
 
@@ -95,7 +96,7 @@ class MarketBarsStore:
         self._base_dir = Path(base_dir)
 
     def path_for(self, ticker: str, year: int) -> Path:
-        return self._base_dir / ticker.upper() / f"{year}.parquet"
+        return self._base_dir / normalise_symbol(ticker) / f"{year}.parquet"
 
     def ensure_raw_basis(self) -> bool:
         """Guarantee the cache holds raw prices, wiping legacy data once.
@@ -133,7 +134,7 @@ class MarketBarsStore:
         return list(range(start.year, end.year + 1))
 
     def list_years(self, ticker: str) -> list[int]:
-        ticker_dir = self._base_dir / ticker.upper()
+        ticker_dir = self._base_dir / normalise_symbol(ticker)
         if not ticker_dir.exists():
             return []
         return sorted(
@@ -219,7 +220,8 @@ class MarketBarsStore:
         Returns the number of files deleted. Used to drop a ticker's
         cache wholesale so the next read refetches it from upstream.
         """
-        ticker_dir = self._base_dir / ticker.upper()
+        ticker = normalise_symbol(ticker)
+        ticker_dir = self._base_dir / ticker
         if not ticker_dir.exists():
             return 0
 
@@ -231,7 +233,7 @@ class MarketBarsStore:
         if not any(ticker_dir.iterdir()):
             ticker_dir.rmdir()
 
-        log.info("Deleted %d cached file(s) for %s", removed, ticker.upper())
+        log.info("Deleted %d cached file(s) for %s", removed, ticker)
         return removed
 
     def read_window(

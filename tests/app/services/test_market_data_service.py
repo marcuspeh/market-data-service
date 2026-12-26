@@ -109,6 +109,21 @@ def today() -> date:
     return Settings.now_ny_date()
 
 
+class TestShutdown:
+    async def test_aclose_closes_both_upstream_clients(
+        self, service: MarketDataService
+    ):
+        service._polygon = MagicMock()
+        service._longbridge = MagicMock()
+        service._polygon.aclose = AsyncMock()
+        service._longbridge.aclose = AsyncMock()
+
+        await service.aclose()
+
+        service._polygon.aclose.assert_awaited_once()
+        service._longbridge.aclose.assert_awaited_once()
+
+
 class TestValidation:
     async def test_to_before_from_raises(self, service: MarketDataService):
         with pytest.raises(ValueError, match="after 'from'"):

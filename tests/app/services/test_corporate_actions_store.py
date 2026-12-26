@@ -41,6 +41,13 @@ def store(tmp_path: Path) -> CorporateActionsStore:
 
 
 class TestLayout:
+    @pytest.mark.parametrize("bad", ["..", "../etc", "AA/BB", "AAPL.."])
+    def test_path_for_rejects_traversal(
+        self, store: CorporateActionsStore, bad: str
+    ):
+        with pytest.raises(ValueError, match="invalid ticker"):
+            store.path_for(bad)
+
     def test_path_for(self, store: CorporateActionsStore):
         path = store.path_for("aapl")
         assert path.name == "AAPL.parquet"
